@@ -1,6 +1,7 @@
 import argparse
 from collections import defaultdict
 import json
+import math
 import os
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -70,6 +71,16 @@ def _dataset_split_meta(pt_path: str) -> Tuple[int, int]:
     return n, seq_len
 
 
+def _dataset_num_channels(pt_path: str) -> int:
+    data = torch.load(pt_path, map_location="cpu")
+    if "samples" not in data:
+        raise ValueError(f"Unsupported dataset format in {pt_path}: missing 'samples'")
+    samples = data["samples"]
+    if samples.ndim != 3:
+        raise ValueError(f"Expected samples shape [N,C,L] in {pt_path}, got {tuple(samples.shape)}")
+    return int(samples.shape[1])
+
+
 def _dataset_has_nan_or_inf(pt_path: str) -> Tuple[bool, bool]:
     data = torch.load(pt_path, map_location="cpu")
     if "samples" not in data:
@@ -87,6 +98,11 @@ class UCRCLSAImageDataset(Dataset):
         transform=None,
         channel_mins: Optional[torch.Tensor] = None,
         channel_maxs: Optional[torch.Tensor] = None,
+        base_height: int = 256,
+        base_width: int = 256,
+        embed_ratio: float = 0.6,
+        embed_lmin: int = 48,
+        embed_lmax: int = 192,
     ) -> None:
         data = torch.load(pt_path, map_location="cpu")
         self.samples = data["samples"].float()
@@ -105,18 +121,76 @@ class UCRCLSAImageDataset(Dataset):
             self.channel_mins = channel_mins
             self.channel_maxs = channel_maxs
 
+        self._base_height = int(base_height)
+        self._base_width = int(base_width)
+        self._embed_ratio = float(embed_ratio)
+        self._embed_lmin = int(embed_lmin)
+        self._embed_lmax = int(embed_lmax)
+
     def __len__(self) -> int:
         return self.samples.shape[0]
 
-    def _to_pil(self, x: torch.Tensor) -> Image.Image:
-        mins = self.channel_mins[:, None]
-        maxs = self.channel_maxs[:, None]
-        denom = torch.where((maxs - mins) > 0, (maxs - mins), torch.ones_like(maxs))
-        x = (x - mins) / denom
-        x = x.clamp(0, 1)
+    def _delay_embed_2d(self, x: np.ndarray, height: int, width: int) -> np.ndarray:
+        if x.ndim != 1:
+            raise ValueError(f"Expected 1D time-series for delay embedding, got shape {x.shape}")
+        if height <= 0 or width <= 0:
+            raise ValueError(f"height and width must be positive, got {(height, width)}")
 
-        gray = (x.numpy() * 255.0).astype(np.uint8)
-        rgb = np.stack([gray, gray, gray], axis=-1)
+        if x.size == 0:
+            x = np.zeros(height, dtype=np.float32)
+
+        length = int(x.size)
+        raw_l = int(math.floor(self._embed_ratio * length))
+        l = min(self._embed_lmax, max(self._embed_lmin, raw_l))
+        l = max(1, min(l, length))
+
+        max_start = max(0, length - l)
+        delay = (max_start / float(width - 1)) if width > 1 else 0.0
+
+        out = np.empty((height, width), dtype=np.float32)
+        for col in range(width):
+            start = int(round(col * delay))
+            if start > max_start:
+                start = max_start
+
+            window = x[start : start + l]
+            if l == height:
+                out[:, col] = window
+            elif l == 1:
+                out[:, col] = window[0]
+            else:
+                src = np.linspace(0.0, 1.0, num=l, dtype=np.float32)
+                dst = np.linspace(0.0, 1.0, num=height, dtype=np.float32)
+                out[:, col] = np.interp(dst, src, window).astype(np.float32)
+        return out
+
+    def _to_pil(self, x: torch.Tensor) -> Image.Image:
+        if x.ndim != 2:
+            raise ValueError(f"Expected sample shape [C, L], got {tuple(x.shape)}")
+        num_channels = int(x.shape[0])
+        if num_channels not in {1, 3}:
+            raise ValueError(
+                f"Delay-embedding eval supports C in {{1, 3}}, got C={num_channels}. "
+                "Use --only_single_channel true or adapt channel aggregation."
+            )
+
+        def _embed_channel(series: torch.Tensor, c_idx: int) -> np.ndarray:
+            vmin = float(self.channel_mins[c_idx])
+            vmax = float(self.channel_maxs[c_idx])
+            if vmax > vmin:
+                series = (series - vmin) / (vmax - vmin)
+            else:
+                series = torch.zeros_like(series)
+            series = series.clamp(0, 1)
+            x2d = self._delay_embed_2d(series.numpy().astype(np.float32), self._base_height, self._base_width)
+            return (x2d * 255.0).astype(np.uint8)
+
+        if num_channels == 1:
+            img = _embed_channel(x[0], 0)
+            rgb = np.stack([img] * 3, axis=-1)
+            return Image.fromarray(rgb)
+
+        rgb = np.stack([_embed_channel(x[c], c) for c in range(3)], axis=-1)
         return Image.fromarray(rgb)
 
     def __getitem__(self, idx: int):
@@ -346,17 +420,34 @@ def _build_backbone(arch: str, checkpoint_path: str, checkpoint_key: str, print_
     return model
 
 
+class _FeatureExtractor(nn.Module):
+    def __init__(self, backbone: nn.Module) -> None:
+        super().__init__()
+        self.backbone = backbone
+
+    def forward(self, x: torch.Tensor):
+        backbone = self.backbone.module if hasattr(self.backbone, "module") else self.backbone
+        return backbone.forward_features(x)
+
+
 @torch.no_grad()
 def extract_features(model: nn.Module, loader: DataLoader, args, device: torch.device):
     model.eval()
     all_feats = []
     all_labels = []
+    total_batches = len(loader)
 
-    for inp, target in loader:
+    if args.print_logs:
+        _log(True, f"[features] extracting {total_batches} batches")
+
+    for batch_idx, (inp, target) in enumerate(loader, start=1):
         inp = inp.to(device, non_blocking=True)
         target = target.to(device, non_blocking=True)
 
-        out = model.forward_features(inp)
+        if args.print_logs:
+            _log(True, f"[features] batch {batch_idx}/{total_batches} forward start")
+
+        out = model(inp)
         cls_token = out["x_norm_clstoken"]
 
         if args.avgpool_patchtokens:
@@ -367,6 +458,15 @@ def extract_features(model: nn.Module, loader: DataLoader, args, device: torch.d
 
         all_feats.append(feats)
         all_labels.append(target)
+
+        if args.print_logs and (batch_idx == 1 or batch_idx == total_batches or batch_idx % max(1, total_batches // 10) == 0):
+            _log(True, f"[features] batch {batch_idx}/{total_batches}")
+
+        if args.print_logs:
+            _log(True, f"[features] batch {batch_idx}/{total_batches} forward done")
+
+    if args.print_logs:
+        _log(True, "[features] done")
 
     return torch.cat(all_feats, dim=0), torch.cat(all_labels, dim=0)
 
@@ -519,10 +619,29 @@ def maybe_run_tsne(
 
 def evaluate_one_dataset(dataset_dir: str, args) -> Dict[str, float]:
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+
+    device_ids = []
+    if args.device_ids.strip():
+        device_ids = [int(x.strip()) for x in args.device_ids.split(",") if x.strip()]
+
+    if (
+        args.use_data_parallel
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.device_count() > 1
+    ):
+        if not device_ids:
+            device_ids = list(range(torch.cuda.device_count()))
+        device = torch.device(f"cuda:{device_ids[0]}")
+
     _log(args.print_logs, f"device={device}")
 
-    model = _build_backbone(args.arch, args.checkpoint_path, args.checkpoint_key, args.print_logs)
-    model = model.to(device)
+    backbone = _build_backbone(args.arch, args.checkpoint_path, args.checkpoint_key, args.print_logs)
+    backbone = backbone.to(device)
+    model = _FeatureExtractor(backbone).to(device)
+    if args.use_data_parallel and device.type == "cuda" and len(device_ids) > 1:
+        model = nn.DataParallel(model, device_ids=device_ids, output_device=device_ids[0])
+        _log(args.print_logs, f"using DataParallel on cuda devices: {device_ids}")
     model.eval()
 
     eval_transform = pth_transforms.Compose([
@@ -608,6 +727,32 @@ def main(args):
         dataset_names = [args.dataset]
 
     skipped = []
+
+    if args.only_single_channel:
+        kept = []
+        for d in dataset_names:
+            ds_dir = os.path.join(args.data_root, d)
+            train_pt = os.path.join(ds_dir, "train.pt")
+            test_pt = os.path.join(ds_dir, "test.pt")
+            try:
+                train_c = _dataset_num_channels(train_pt)
+                test_c = _dataset_num_channels(test_pt)
+            except Exception as e:
+                skipped.append({"dataset": d, "reason": f"channel_check_failed: {e}"})
+                continue
+
+            if train_c == 1 and test_c == 1:
+                kept.append(d)
+            else:
+                skipped.append(
+                    {
+                        "dataset": d,
+                        "reason": f"not_single_channel(train_C={train_c}, test_C={test_c})",
+                    }
+                )
+
+        dataset_names = kept
+
     if not args.include_excluded_datasets:
         kept = []
         for d in dataset_names:
@@ -652,11 +797,35 @@ def main(args):
 
         dataset_names = kept
 
+    out_json = os.path.join(args.output_dir, "json", _result_filename(args))
+
+    def _write_snapshot() -> Dict[str, object]:
+        ok_acc = [v["acc1"] for v in all_results.values() if "acc1" in v]
+        summary = {
+            "num_datasets": len(dataset_names),
+            "num_skipped": len(skipped),
+            "num_success": len(ok_acc),
+            "mean_acc1": float(np.mean(ok_acc)) if ok_acc else None,
+        }
+
+        payload = {
+            "config": vars(args),
+            "summary": summary,
+            "skipped_datasets": skipped,
+            "results": all_results,
+        }
+
+        with open(out_json, "w") as f:
+            json.dump(payload, f, indent=2)
+
+        return payload
+
     all_results = {}
     for name in dataset_names:
         ds_dir = os.path.join(args.data_root, name)
         if not os.path.isdir(ds_dir):
             all_results[name] = {"error": f"missing dataset dir: {ds_dir}"}
+            _write_snapshot()
             continue
 
         try:
@@ -666,24 +835,10 @@ def main(args):
         except Exception as e:
             all_results[name] = {"error": str(e)}
 
-    ok_acc = [v["acc1"] for v in all_results.values() if "acc1" in v]
-    summary = {
-        "num_datasets": len(dataset_names),
-        "num_skipped": len(skipped),
-        "num_success": len(ok_acc),
-        "mean_acc1": float(np.mean(ok_acc)) if ok_acc else None,
-    }
+        _write_snapshot()
 
-    payload = {
-        "config": vars(args),
-        "summary": summary,
-        "skipped_datasets": skipped,
-        "results": all_results,
-    }
-
-    out_json = os.path.join(args.output_dir, "json", _result_filename(args))
-    with open(out_json, "w") as f:
-        json.dump(payload, f, indent=2)
+    payload = _write_snapshot()
+    summary = payload["summary"]
 
     if args.print_logs:
         print(json.dumps(summary, indent=2), flush=True)
@@ -710,6 +865,7 @@ if __name__ == "__main__":
     parser.add_argument("--result_filename", default="", type=str)
 
     parser.add_argument("--include_excluded_datasets", default=False, type=bool_flag)
+    parser.add_argument("--only_single_channel", default=False, type=bool_flag)
     parser.add_argument("--skip_nan_inf_datasets", default=True, type=bool_flag)
     parser.add_argument("--min_train_samples_for_eval", default=30, type=int)
     parser.add_argument("--min_test_samples_for_eval", default=30, type=int)
@@ -726,5 +882,7 @@ if __name__ == "__main__":
     parser.add_argument("--weight_decay", default=0.0, type=float)
     parser.add_argument("--seed", default=0, type=int)
     parser.add_argument("--device", default="", type=str, help="Optional override, e.g. cuda:0 or cpu.")
+    parser.add_argument("--use_data_parallel", default=False, type=bool_flag, help="Enable nn.DataParallel when multiple CUDA devices are available.")
+    parser.add_argument("--device_ids", default="", type=str, help="Comma-separated CUDA ids for DataParallel, e.g. '0,1'. Empty uses all visible GPUs.")
 
     main(parser.parse_args())

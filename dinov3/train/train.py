@@ -5,7 +5,9 @@
 
 import argparse
 import copy
+import itertools
 import gc
+import json
 import logging
 import math
 import os
@@ -15,6 +17,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed
+import torchvision.utils as tv_utils
 from torch.distributed._tensor import DTensor
 
 import dinov3.distributed as distributed
@@ -45,6 +48,94 @@ torch.backends.cuda.matmul.allow_tf32 = True  # pytorch 1.12 sets this to false 
 torch.backends.cudnn.benchmark = False  # True
 
 logger = logging.getLogger("dinov3")
+
+
+# Invert dataset normalization so saved debug previews are human-readable images.
+def _denormalize_for_visualization(images, rgb_mean, rgb_std):
+    if images.ndim != 4:
+        return images
+    channels = images.shape[1]
+    if channels != len(rgb_mean) or channels != len(rgb_std):
+        return images.clamp(0.0, 1.0)
+    mean = torch.tensor(rgb_mean, dtype=images.dtype, device=images.device).view(1, channels, 1, 1)
+    std = torch.tensor(rgb_std, dtype=images.dtype, device=images.device).view(1, channels, 1, 1)
+    return (images * std + mean).clamp(0.0, 1.0)
+
+
+# Periodically save a compact preview panel + metadata to verify sample-to-render transformations during training.
+# Runs on main process only and is controlled by `train.transform_checks` config.
+def maybe_save_transform_checks(cfg, data, iteration):
+    checks_cfg = cfg.train.get("transform_checks", None)
+    if not checks_cfg or not checks_cfg.get("enabled", False):
+        return
+    if not distributed.is_main_process():
+        return
+
+    every_iters = int(checks_cfg.get("every_iters", 200))
+    if every_iters <= 0 or iteration % every_iters != 0:
+        return
+
+    global_crops = data.get("collated_global_crops", None)
+    local_crops = data.get("collated_local_crops", None)
+    if global_crops is None or local_crops is None:
+        return
+
+    n_global_crops = 2
+    if global_crops.shape[0] % n_global_crops != 0:
+        return
+    batch_size = global_crops.shape[0] // n_global_crops
+    if batch_size == 0:
+        return
+
+    num_samples = max(1, min(int(checks_cfg.get("num_samples", 8)), batch_size))
+    n_local_crops = cfg.crops.local_crops_number
+    if n_local_crops <= 0 or local_crops.shape[0] < n_local_crops * num_samples:
+        return
+
+    output_subdir = checks_cfg.get("output_subdir", "transform_checks")
+    output_dir = Path(cfg.train.output_dir, output_subdir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    global_unflattened = global_crops.detach().float().cpu().unflatten(0, (n_global_crops, batch_size))
+    local_unflattened = local_crops.detach().float().cpu().unflatten(0, (n_local_crops, batch_size))
+
+    global_view_1 = global_unflattened[0, :num_samples]
+    global_view_2 = global_unflattened[1, :num_samples]
+    local_view_1 = local_unflattened[0, :num_samples]
+
+    target_hw = global_view_1.shape[-2:]
+    if local_view_1.shape[-2:] != target_hw:
+        local_view_1 = torch.nn.functional.interpolate(
+            local_view_1,
+            size=target_hw,
+            mode="bilinear",
+            align_corners=False,
+        )
+
+    rgb_mean = list(cfg.crops.rgb_mean)
+    rgb_std = list(cfg.crops.rgb_std)
+    global_view_1 = _denormalize_for_visualization(global_view_1, rgb_mean=rgb_mean, rgb_std=rgb_std)
+    global_view_2 = _denormalize_for_visualization(global_view_2, rgb_mean=rgb_mean, rgb_std=rgb_std)
+    local_view_1 = _denormalize_for_visualization(local_view_1, rgb_mean=rgb_mean, rgb_std=rgb_std)
+
+    panel = torch.cat([global_view_1, global_view_2, local_view_1], dim=0)
+    image_path = output_dir / f"iter_{iteration:07d}.png"
+    tv_utils.save_image(panel, image_path, nrow=num_samples)
+
+    sample_indices = data.get("sample_indices")
+    sample_targets = data.get("sample_targets")
+    metadata = {
+        "iteration": int(iteration),
+        "num_samples": int(num_samples),
+        "rows": ["global_view_1", "global_view_2", "local_view_1"],
+        "sample_indices": sample_indices[:num_samples].tolist() if sample_indices is not None else None,
+        "sample_targets": sample_targets[:num_samples].tolist() if sample_targets is not None else None,
+    }
+    metadata_path = output_dir / f"iter_{iteration:07d}.json"
+    with open(metadata_path, "w") as f:
+        json.dump(metadata, f, indent=2)
+
+    logger.info("Saved transform checks at iteration %d to %s", iteration, image_path)
 
 
 def get_args_parser(add_help: bool = True):
@@ -314,6 +405,8 @@ def build_data_loader_from_cfg(
 
     if isinstance(dataset, torch.utils.data.IterableDataset):
         sampler_type = SamplerType.INFINITE
+    elif hasattr(dataset, "_index_map"):
+        sampler_type = SamplerType.BALANCED_EPOCH
     else:
         sampler_type = SamplerType.SHARDED_INFINITE if cfg.train.cache_dataset else SamplerType.INFINITE
 
@@ -436,9 +529,11 @@ def do_train(cfg, model, resume=False):
     gc.disable()
     gc.collect()
 
-    # Training loop
+    # Training loop (per-epoch so samplers can be reseeded per-epoch)
     student = model.student
     iteration = start_iter
+    start_epoch = start_iter // OFFICIAL_EPOCH_LENGTH
+    start_offset = start_iter % OFFICIAL_EPOCH_LENGTH
     num_gram_updates = 0
     if (
         cfg.gram.use_loss
@@ -452,131 +547,155 @@ def do_train(cfg, model, resume=False):
         num_gram_updates = math.ceil((start_iter + 1 - cfg.gram.it_first_update) / cfg.gram.update_frequency)
         logger.info(f"Gram was updated {num_gram_updates} times before iteration {start_iter}")
     consecutive_nan_count = 0
-    for data in metric_logger.log_every(
-        data_loader,
-        print_freq=10,
-        header="Training",
-        n_iterations=max_iter,
-        start_iteration=start_iter,
-    ):
-        it = iteration
-        data["global_batch_size"] = global_batch_size
-        if iteration > max_iter:
-            return
 
-        # Garbage collection (trigger manually so it happens on all ranks at the same time)
-        if (iteration + 1) % 150 == 0:
-            logger.info("Garbage collection")
-            gc.collect()
+    # Outer per-epoch loop so we can call sampler.set_epoch(epoch) deterministically
+    for epoch in range(start_epoch, cfg.optim.epochs):
+        # call set_epoch on sampler if available
+        sampler = getattr(data_loader, "sampler", None)
+        if sampler is not None and hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(epoch)
 
-        if cfg.gram.use_loss and model.gram_it_load_ema_teacher == it:
-            logger.info(f"Loading EMA teacher into Gram teacher before iteration {it}")
-            model.gram_load_ema_teacher()
+        # create a fresh iterator for this epoch so the sampler.__iter__ runs anew
+        epoch_iter = iter(data_loader)
+        # if resuming mid-epoch, advance the iterator
+        if epoch == start_epoch and start_offset > 0:
+            epoch_iter = itertools.islice(epoch_iter, start_offset, None)
 
-        # Learning rates and other schedules
-        lr = lr_schedule[it]
-        wd = wd_schedule[it]
-        mom = momentum_schedule[it]
-        teacher_temp = teacher_temp_schedule[it]
-        last_layer_lr = last_layer_lr_schedule[it]
-        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
+        # number of iterations to run in this epoch
+        epoch_iters = OFFICIAL_EPOCH_LENGTH - start_offset if epoch == start_epoch else OFFICIAL_EPOCH_LENGTH
 
-        # Forward backward
-        optimizer.zero_grad(set_to_none=True)
-        total_loss, metrics_dict = model.forward_backward(data, teacher_temp=teacher_temp, iteration=it)
-
-        # Gradient clipping
-        if cfg.optim.clip_grad:
-            for k, v in student.items():
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    v.parameters(),
-                    max_norm=cfg.optim.clip_grad,
-                )
-                metrics_dict[f"{k}_grad_norm"] = (
-                    grad_norm.full_tensor().item()
-                    if isinstance(grad_norm, torch.distributed.tensor.DTensor)
-                    else grad_norm.item()
-                )
-
-        # Reduce total_loss to check for NaNs, reduce metrics for logging
-        total_loss_all_ranks = total_loss.new_empty(distributed.get_subgroup_size())
-        torch.distributed.all_gather_into_tensor(
-            total_loss_all_ranks,
-            total_loss.detach(),
-            group=distributed.get_process_subgroup(),
-        )
-        total_loss = total_loss_all_ranks.mean()
-        metrics_values = torch.stack(
-            [torch.as_tensor(v, dtype=torch.float32, device=total_loss.device).detach() for v in metrics_dict.values()]
-        )
-        torch.distributed.all_reduce(
-            metrics_values,
-            op=torch.distributed.ReduceOp.AVG,
-            group=distributed.get_process_subgroup(),
-        )
-        metrics_dict = dict(zip(metrics_dict.keys(), metrics_values))
-        if total_loss_all_ranks.isnan().any():
-            consecutive_nan_count += 1
-            which_ranks = total_loss_all_ranks.isnan().nonzero().flatten().tolist()
-            logger.warning("NaN loss detected on ranks: %s", which_ranks)
-            logger.warning("Consecutive NaNs: %d", consecutive_nan_count)
-            metrics_dict_str = "\n".join([f"{k}: {v}" for k, v in metrics_dict.items()])
-            logger.warning("All-reduced metrics:\n%s", metrics_dict_str)
-            if consecutive_nan_count > 2 and not cfg.multidistillation.enabled:
-                msg = "Too many consecutive nans detected in loss, aborting..."
-                logger.error(msg)
-                raise RuntimeError(msg)
-        else:
-            consecutive_nan_count = 0
-        # Step optimizer
-        optimizer.step()
-        model._current_iteration = it
-        model.update_ema(mom)
-
-        # [GRAM] Update gram teacher when using gram teacher and frequent updates
-        if (
-            cfg.gram.use_loss
-            and model.gram_rep_update
-            and (it + 1) >= model.gram_it_first_update
-            and (it + 1) % model.gram_update_frequency == 0
-            and (cfg.gram.max_updates is None or num_gram_updates < cfg.gram.max_updates)
+        for data in metric_logger.log_every(
+            epoch_iter,
+            print_freq=10,
+            header=f"Training epoch {epoch}",
+            n_iterations=epoch_iters,
+            start_iteration=iteration,
         ):
-            logger.info(f"Updating Gram teacher from EMA teacher after iteration {it}")
-            model.update_gram()
-            num_gram_updates += 1
+            it = iteration
+            data["global_batch_size"] = global_batch_size
+            maybe_save_transform_checks(cfg=cfg, data=data, iteration=it)
+            if iteration > max_iter:
+                return
 
-        # Log metrics
-        metric_logger.update(lr=lr)
-        metric_logger.update(wd=wd)
-        metric_logger.update(mom=mom)
-        metric_logger.update(last_layer_lr=last_layer_lr)
-        metric_logger.update(total_loss=total_loss, **metrics_dict)
+            # Garbage collection (trigger manually so it happens on all ranks at the same time)
+            if (iteration + 1) % 150 == 0:
+                logger.info("Garbage collection")
+                gc.collect()
 
-        # Submit evaluation jobs
-        if (
-            cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
-            # and iteration != max_iter - 1
-        ):
-            do_test(cfg, model, f"training_{iteration}", process_group=process_subgroup)
-            torch.cuda.synchronize()
+            if cfg.gram.use_loss and model.gram_it_load_ema_teacher == it:
+                logger.info(f"Loading EMA teacher into Gram teacher before iteration {it}")
+                model.gram_load_ema_teacher()
 
-        # Checkpointing
-        if (iteration + 1) % cfg.checkpointing.period == 0:
-            torch.cuda.synchronize()
-            save_checkpoint(
-                ckpt_dir / str(iteration),
-                iteration=iteration,
-                model=model,
-                optimizer=optimizer,
-                overwrite=True,
-                process_group=process_subgroup,
+            # Learning rates and other schedules
+            lr = lr_schedule[it]
+            wd = wd_schedule[it]
+            mom = momentum_schedule[it]
+            teacher_temp = teacher_temp_schedule[it]
+            last_layer_lr = last_layer_lr_schedule[it]
+            apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
+
+            # Forward backward
+            optimizer.zero_grad(set_to_none=True)
+            total_loss, metrics_dict = model.forward_backward(data, teacher_temp=teacher_temp, iteration=it)
+
+            # Gradient clipping
+            if cfg.optim.clip_grad:
+                for k, v in student.items():
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        v.parameters(),
+                        max_norm=cfg.optim.clip_grad,
+                    )
+                    metrics_dict[f"{k}_grad_norm"] = (
+                        grad_norm.full_tensor().item()
+                        if isinstance(grad_norm, torch.distributed.tensor.DTensor)
+                        else grad_norm.item()
+                    )
+
+            # Reduce total_loss to check for NaNs, reduce metrics for logging
+            total_loss_all_ranks = total_loss.new_empty(distributed.get_subgroup_size())
+            torch.distributed.all_gather_into_tensor(
+                total_loss_all_ranks,
+                total_loss.detach(),
+                group=distributed.get_process_subgroup(),
             )
-            if distributed.is_subgroup_main_process():
-                keep_last_n_checkpoints(ckpt_dir, cfg.checkpointing.max_to_keep)
-                if "keep_every" in cfg.checkpointing and (iteration + 1) % cfg.checkpointing.keep_every == 0:
-                    keep_checkpoint_copy(ckpt_dir / str(iteration))
+            total_loss = total_loss_all_ranks.mean()
+            metrics_values = torch.stack(
+                [torch.as_tensor(v, dtype=torch.float32, device=total_loss.device).detach() for v in metrics_dict.values()]
+            )
+            torch.distributed.all_reduce(
+                metrics_values,
+                op=torch.distributed.ReduceOp.AVG,
+                group=distributed.get_process_subgroup(),
+            )
+            metrics_dict = dict(zip(metrics_dict.keys(), metrics_values))
+            if total_loss_all_ranks.isnan().any():
+                consecutive_nan_count += 1
+                which_ranks = total_loss_all_ranks.isnan().nonzero().flatten().tolist()
+                logger.warning("NaN loss detected on ranks: %s", which_ranks)
+                logger.warning("Consecutive NaNs: %d", consecutive_nan_count)
+                metrics_dict_str = "\n".join([f"{k}: {v}" for k, v in metrics_dict.items()])
+                logger.warning("All-reduced metrics:\n%s", metrics_dict_str)
+                if consecutive_nan_count > 2 and not cfg.multidistillation.enabled:
+                    msg = "Too many consecutive nans detected in loss, aborting..."
+                    logger.error(msg)
+                    raise RuntimeError(msg)
+            else:
+                consecutive_nan_count = 0
+            # Step optimizer
+            optimizer.step()
+            model._current_iteration = it
+            model.update_ema(mom)
 
-        iteration = iteration + 1
+            # [GRAM] Update gram teacher when using gram teacher and frequent updates
+            if (
+                cfg.gram.use_loss
+                and model.gram_rep_update
+                and (it + 1) >= model.gram_it_first_update
+                and (it + 1) % model.gram_update_frequency == 0
+                and (cfg.gram.max_updates is None or num_gram_updates < cfg.gram.max_updates)
+            ):
+                logger.info(f"Updating Gram teacher from EMA teacher after iteration {it}")
+                model.update_gram()
+                num_gram_updates += 1
+
+            # Log metrics
+            metric_logger.update(lr=lr)
+            metric_logger.update(wd=wd)
+            metric_logger.update(mom=mom)
+            metric_logger.update(last_layer_lr=last_layer_lr)
+            metric_logger.update(total_loss=total_loss, **metrics_dict)
+
+            # Submit evaluation jobs
+            if (
+                cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
+                # and iteration != max_iter - 1
+            ):
+                do_test(cfg, model, f"training_{iteration}", process_group=process_subgroup)
+                torch.cuda.synchronize()
+
+            # Checkpointing
+            if (iteration + 1) % cfg.checkpointing.period == 0:
+                torch.cuda.synchronize()
+                save_checkpoint(
+                    ckpt_dir / str(iteration),
+                    iteration=iteration,
+                    model=model,
+                    optimizer=optimizer,
+                    overwrite=True,
+                    process_group=process_subgroup,
+                )
+                if distributed.is_subgroup_main_process():
+                    keep_last_n_checkpoints(ckpt_dir, cfg.checkpointing.max_to_keep)
+                    if "keep_every" in cfg.checkpointing and (iteration + 1) % cfg.checkpointing.keep_every == 0:
+                        keep_checkpoint_copy(ckpt_dir / str(iteration))
+
+            iteration = iteration + 1
+            # end epoch early if we passed max iterations
+            if iteration > max_iter:
+                metric_logger.synchronize_between_processes()
+                return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+        # after finishing epoch, reset start_offset
+        start_offset = 0
     metric_logger.synchronize_between_processes()
 
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
@@ -597,7 +716,7 @@ def main(argv=None):
     else:
         setup_job(output_dir=args.output_dir, seed=args.seed)
         cfg = setup_config(args, strict_cfg=False)
-        logger.info(cfg)
+        logger.info("%s", cfg)
         setup_logging(
             output=os.path.join(os.path.abspath(args.output_dir), "nan_logs"),
             name="nan_logger",

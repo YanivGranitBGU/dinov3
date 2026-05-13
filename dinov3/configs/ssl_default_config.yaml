@@ -62,13 +62,13 @@ gram:
   global_teacher_resize_antialias: false  # Whether to use antialiasing when resizing the outputs of the gram teacher
   loss_weight_schedule: null  # (dict): If not None, use a schedule for the loss weight instead of `loss_weight`
 train:
-  batch_size_per_gpu: 64
+  batch_size_per_gpu: 16
   dataset_path: UCRDelayEmbedding:root=/home/yanivgra/dinov3/dinov3/data/datasets/multivariate:split=TRAIN
   data_config: null
   output_dir: .
   saveckp_freq: 20
   seed: 0
-  num_workers: 10
+  num_workers: 16
   OFFICIAL_EPOCH_LENGTH: 1250
   monitor_gradient_norm: true
   chunk_schedule: []
@@ -77,10 +77,15 @@ train:
   centering: "sinkhorn_knopp" # or "sinkhorn_knopp"
   checkpointing: false
   checkpointing_full: false  # aggressive checkpointing
-  compile: false
+  compile: true
   cudagraphs: false
   sharded_eval_checkpoint: false
   cache_dataset: false
+  transform_checks:
+    enabled: false
+    every_iters: 200
+    num_samples: 8
+    output_subdir: transform_checks
 student:
   arch: vit_large
   patch_size: 16
@@ -89,7 +94,7 @@ student:
   pretrained_weights: ''
   ffn_layer: "mlp"
   ffn_ratio: 4.0
-  resume_from_teacher_chkpt: ""
+  resume_from_teacher_chkpt: "/home/yanivgra/dinov3/dinov3/checkpoints/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth"
   qkv_bias: true
   proj_bias: true
   ffn_bias: true

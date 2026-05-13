@@ -12,7 +12,13 @@ import torch
 from torch.utils.data import Sampler
 
 from .datasets import ADE20K, CocoCaptions, ImageNet, ImageNet22k, NYU
-from .samplers import EpochSampler, InfiniteSampler, ShardedInfiniteSampler
+from .samplers import (
+    BalancedDistributedSampler,
+    BalancedEpochSampler,
+    EpochSampler,
+    InfiniteSampler,
+    ShardedInfiniteSampler,
+)
 
 logger = logging.getLogger("dinov3")
 
@@ -23,6 +29,8 @@ class SamplerType(Enum):
     INFINITE = 2
     SHARDED_INFINITE = 3
     SHARDED_INFINITE_NEW = 4
+    BALANCED_EPOCH = 5
+    BALANCED_DISTRIBUTED = 6
 
 
 def _make_bool_str(b: bool) -> str:
@@ -187,6 +195,20 @@ def _make_sampler(
             seed=seed,
             drop_last=False,
         )
+    elif type == SamplerType.BALANCED_EPOCH:
+        logger.info("sampler: balanced epoch")
+        # size is interpreted as epoch size when > 0, else full dataset
+        return BalancedEpochSampler(dataset=dataset, size=size, shuffle=shuffle, seed=seed, start=advance if advance else None, step=None)
+    elif type == SamplerType.BALANCED_DISTRIBUTED:
+        logger.info("sampler: balanced distributed")
+        if size > 0:
+            raise ValueError("sampler size > 0 is invalid")
+        return BalancedDistributedSampler(
+            dataset=dataset,
+            shuffle=shuffle,
+            seed=seed,
+            advance=advance,
+        )
 
     logger.info("sampler: none")
     return None
@@ -219,7 +241,8 @@ def make_data_loader(
         num_workers: The number of workers to use.
         shuffle: Whether to shuffle samples.
         seed: The random seed to use.
-        sampler_type: Which sampler to use: EPOCH, INFINITE, SHARDED_INFINITE, SHARDED_INFINITE_NEW, DISTRIBUTED or None.
+        sampler_type: Which sampler to use: EPOCH, INFINITE, SHARDED_INFINITE, SHARDED_INFINITE_NEW,
+            BALANCED_DISTRIBUTED, DISTRIBUTED or None.
         sampler_size: The number of images per epoch (when applicable) or -1 for the entire dataset.
         sampler_advance: How many samples to skip (when applicable).
         drop_last: Whether the last non-full batch of data should be dropped.

@@ -264,6 +264,34 @@ def _is_int(s: str) -> bool:
         return False
 
 
+def _normalize_checkpoint_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    cleaned = {}
+    for key, tensor in state_dict.items():
+        normalized_key = key
+        if normalized_key.startswith("module."):
+            normalized_key = normalized_key[len("module.") :]
+        if normalized_key.startswith("backbone."):
+            normalized_key = normalized_key[len("backbone.") :]
+        cleaned[normalized_key] = tensor
+    return cleaned
+
+
+def _score_state_dict_match(state_dict: dict[str, torch.Tensor], target: torch.nn.Module, skip_load_keys: List[str] | None = None) -> int:
+    skip_load_keys = skip_load_keys or []
+    target_state_dict = target.state_dict()
+    # Filter out keys that should be skipped (e.g., LoRA adapter keys for pretrained checkpoints without LoRA)
+    # and remove PEFT wrapper prefixes (base_model.model. prefix added by PEFT when wrapping models)
+    target_state_dict_filtered = {}
+    for k, v in target_state_dict.items():
+        # Skip keys that match skip_load_keys
+        if any(skip_key in k for skip_key in skip_load_keys):
+            continue
+        # Remove PEFT wrapper prefix for fair comparison
+        normalized_key = k.replace("base_model.model.", "")
+        target_state_dict_filtered[normalized_key] = v
+    return len(set(state_dict.keys()) & set(target_state_dict_filtered.keys()))
+
+
 # Initialize a FSDP2 model from DCP or PyTorch standard checkpoint
 def init_fsdp_model_from_checkpoint(
     model: torch.nn.Module,
@@ -272,9 +300,52 @@ def init_fsdp_model_from_checkpoint(
     keys_not_sharded: List[str] | None = None,
     process_group: dist.ProcessGroup = None,
 ):
+    skip_load_keys = skip_load_keys or []
+    keys_not_sharded = keys_not_sharded or []
+
     if not Path(checkpoint_path).is_dir():  # PyTorch standard checkpoint
         logger.info(f"Loading pretrained weights from {checkpoint_path}")
-        chkpt = torch.load(checkpoint_path, map_location="cpu")["teacher"]
+        checkpoint = torch.load(checkpoint_path, map_location="cpu")
+        if isinstance(checkpoint, dict):
+            for checkpoint_key in ("teacher", "model", "state_dict"):
+                if checkpoint_key in checkpoint and isinstance(checkpoint[checkpoint_key], dict):
+                    checkpoint = checkpoint[checkpoint_key]
+                    break
+        if not isinstance(checkpoint, dict):
+            raise ValueError(f"Unsupported checkpoint format at {checkpoint_path}")
+
+        candidate_state_dicts = [
+            ("raw", checkpoint),
+            ("normalized", _normalize_checkpoint_state_dict(checkpoint)),
+        ]
+        candidate_targets = [("model", model)]
+        if hasattr(model, "backbone") and isinstance(getattr(model, "backbone"), torch.nn.Module):
+            candidate_targets.append(("backbone", getattr(model, "backbone")))
+
+        best_score = -1
+        best_target = model
+        best_target_name = "model"
+        best_state_dict = checkpoint
+        best_variant_name = "raw"
+        for target_name, target in candidate_targets:
+            for variant_name, state_dict in candidate_state_dicts:
+                score = _score_state_dict_match(state_dict, target, skip_load_keys)
+                if score > best_score:
+                    best_score = score
+                    best_target = target
+                    best_target_name = target_name
+                    best_state_dict = state_dict
+                    best_variant_name = variant_name
+
+        if best_score <= 0:
+            raise ValueError(
+                f"Checkpoint at {checkpoint_path} does not match model or backbone state dict keys"
+            )
+
+        logger.info(
+            f"Matched checkpoint {checkpoint_path} to {best_target_name} using {best_variant_name} keys "
+            f"({best_score} overlapping parameters)"
+        )
         from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
         if process_group is None:
@@ -285,20 +356,54 @@ def init_fsdp_model_from_checkpoint(
             )
         else:
             world_mesh = DeviceMesh.from_group(process_group, "cuda")
-        chkpt = {
-            key: (
-                torch.distributed.tensor.distribute_tensor(tensor, world_mesh, src_data_rank=None)
-                if not any(key_not_sharded in key for key_not_sharded in keys_not_sharded)
-                else tensor
-            )
-            for key, tensor in chkpt.items()
-        }
-        model.load_state_dict(
-            {
-                key: tensor
-                for key, tensor in chkpt.items()
-                if not any(skip_load_key in key for skip_load_key in skip_load_keys)
-            }
+        
+        # For PEFT-wrapped models, map checkpoint keys to model keys first to determine sharding
+        model_state_dict_keys = set(best_target.state_dict().keys())
+        key_mapping = {}  # Maps checkpoint key to final model key
+        for ckpt_key in best_state_dict.keys():
+            if any(skip_load_key in ckpt_key for skip_load_key in skip_load_keys):
+                continue
+            # Try to find the corresponding model key with PEFT wrapper prefix
+            peft_key = f"base_model.model.{ckpt_key}"
+            if peft_key in model_state_dict_keys:
+                key_mapping[ckpt_key] = peft_key
+            elif ckpt_key in model_state_dict_keys:
+                key_mapping[ckpt_key] = ckpt_key
+        
+        # Distribute tensors based on checkpoint key names, but check against both checkpoint and model key patterns
+        chkpt = {}
+        for ckpt_key, tensor in best_state_dict.items():
+            if ckpt_key not in key_mapping:
+                continue  # Skip keys that won't be loaded
+            # Determine sharding: check if this key matches any keys_not_sharded pattern
+            # keys_not_sharded patterns may use "backbone." prefix from original model, but checkpoint keys don't
+            # So we check both the checkpoint key directly and with "backbone." prefix added
+            should_shard = True
+            for key_not_sharded_pattern in keys_not_sharded:
+                # Check if pattern matches checkpoint key directly (e.g., "rope_embed.periods" in "rope_embed.periods")
+                if key_not_sharded_pattern in ckpt_key:
+                    should_shard = False
+                    break
+                # Check if pattern matches after removing "backbone." prefix (e.g., "rope_embed.periods" from "backbone.rope_embed.periods")
+                pattern_without_backbone = key_not_sharded_pattern.replace("backbone.", "")
+                if pattern_without_backbone in ckpt_key:
+                    should_shard = False
+                    break
+            
+            if should_shard:
+                chkpt[ckpt_key] = torch.distributed.tensor.distribute_tensor(tensor, world_mesh, src_data_rank=None)
+            else:
+                chkpt[ckpt_key] = tensor
+        
+        # Build load_target with properly mapped keys
+        load_target = {}
+        for ckpt_key, tensor in chkpt.items():
+            final_model_key = key_mapping[ckpt_key]
+            load_target[final_model_key] = tensor
+        msg = best_target.load_state_dict(load_target, strict=False)
+        logger.info(
+            f"Loaded checkpoint from {checkpoint_path} with {len(msg.missing_keys)} missing keys and "
+            f"{len(msg.unexpected_keys)} unexpected keys"
         )
     else:  # DCP checkpoint
         load_checkpoint(ckpt_dir=checkpoint_path, model=model, process_group=process_group)

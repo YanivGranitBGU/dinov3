@@ -23,6 +23,8 @@ from dinov3.train.cosine_lr_scheduler import linear_warmup_cosine_decay
 from dinov3.train.param_groups import fuse_params_groups, get_params_groups_with_decay_fsdp
 from dinov3.utils import count_parameters
 from peft import LoraConfig, get_peft_model
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
 logger = logging.getLogger("dinov3")
 
 
@@ -939,10 +941,21 @@ class SSLMetaArch(nn.Module):
 
         student_param_list, teacher_param_list = self.ema_params_lists
         with torch.no_grad():
+            # Synchronize all ranks before merging: ensure all have finished forward/backward passes
+            torch.distributed.barrier()
+            
+            # Merge adapters, using FSDP.summon_full_params for sharded modules
+            # This temporarily unshardes the module so merge_adapter() can work with full tensors
             for k in self.student.keys():
                 s_module = self.student[k]
                 if hasattr(s_module, "merge_adapter"):
-                    s_module.merge_adapter()
+                    if isinstance(s_module, FSDP):
+                        # Module is FSDP-wrapped; unshard temporarily for merge
+                        with FSDP.summon_full_params(s_module):
+                            s_module.merge_adapter()
+                    else:
+                        # Module is not sharded; merge normally
+                        s_module.merge_adapter()
             try:
                 torch._foreach_mul_(teacher_param_list, m)
                 torch._foreach_add_(teacher_param_list, student_param_list, alpha=1 - m)

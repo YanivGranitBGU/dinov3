@@ -8,6 +8,19 @@ import random
 import torch
 
 
+# Convert sample index/target values to scalar ints for stable JSON/log output.
+# Non-scalar or unsupported values fall back to `default` to avoid collate-time failures.
+def _safe_int(value, default=-1):
+    if isinstance(value, torch.Tensor):
+        if value.numel() == 1:
+            return int(value.item())
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def collate_data_and_cast(
     samples_list,
     mask_ratio_tuple,
@@ -59,6 +72,17 @@ def collate_data_and_cast(
 
     random.shuffle(masks_list)
 
+    sample_indices = []
+    sample_targets = []
+    for s in samples_list:
+        target = s[1]
+        if isinstance(target, tuple) and len(target) == 2:
+            sample_idx, sample_target = target
+        else:
+            sample_idx, sample_target = -1, target
+        sample_indices.append(_safe_int(sample_idx, default=-1))
+        sample_targets.append(_safe_int(sample_target, default=-1))
+
     collated_masks = torch.stack(masks_list).flatten(1)
     mask_indices_list = collated_masks.flatten().nonzero().flatten()
 
@@ -72,6 +96,8 @@ def collate_data_and_cast(
         "masks_weight": masks_weight,
         "upperbound": upperbound,
         "n_masked_patches": torch.full((1,), fill_value=mask_indices_list.shape[0], dtype=torch.long),
+        "sample_indices": torch.tensor(sample_indices, dtype=torch.long),
+        "sample_targets": torch.tensor(sample_targets, dtype=torch.long),
     }
     if collated_gram_teacher_crops is not None:
         out["collated_gram_teacher_crops"] = collated_gram_teacher_crops.to(dtype)
@@ -121,5 +147,10 @@ def get_batch_subset(collated_data_batch, divide_by):
 
     if "global_batch_size" in collated_data_batch.keys():
         new_batch["global_batch_size"] = collated_data_batch["global_batch_size"] // divide_by
+
+    if "sample_indices" in collated_data_batch.keys():
+        new_batch["sample_indices"] = collated_data_batch["sample_indices"][:target_bs]
+    if "sample_targets" in collated_data_batch.keys():
+        new_batch["sample_targets"] = collated_data_batch["sample_targets"][:target_bs]
 
     return new_batch
