@@ -23,7 +23,6 @@ from dinov3.train.cosine_lr_scheduler import linear_warmup_cosine_decay
 from dinov3.train.param_groups import fuse_params_groups, get_params_groups_with_decay_fsdp
 from dinov3.utils import count_parameters
 from peft import LoraConfig, get_peft_model
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 logger = logging.getLogger("dinov3")
 
@@ -58,6 +57,7 @@ class SSLMetaArch(nn.Module):
         logger.info(f"Number of parameters: {count_parameters(student_backbone)}")
         if getattr(cfg, "lora", None) and cfg.lora.use_lora:
             student_backbone = self.apply_lora(student_backbone)
+            teacher_backbone = self.apply_lora(teacher_backbone)
         student_model_dict["backbone"] = student_backbone
         teacher_model_dict["backbone"] = teacher_backbone
         gram_model_dict["backbone"] = gram_backbone
@@ -699,21 +699,6 @@ class SSLMetaArch(nn.Module):
 
         return loss_accumulator, loss_dict
 
-    @torch.no_grad()
-    def gram_load_ema_teacher(self):
-        if self.has_gram_teacher:
-            skip_load_prefixes = ["dino_head.", "ibot_head."]
-            self.gram_teacher.load_state_dict(
-                {
-                    k: v
-                    for k, v in self.model_ema.state_dict().items()
-                    if not any(k.startswith(prefix) for prefix in skip_load_prefixes)
-                }
-            )
-            self.gram_teacher.requires_grad_(False)
-            self.gram_teacher.eval()
-            self.gram_teacher_initialized = True
-
     def train(self):
         super().train()
         self.teacher.eval()
@@ -727,53 +712,47 @@ class SSLMetaArch(nn.Module):
         loss.backward()
 
     def update_ema(self, m):
-        if getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora:
-            self._update_ema_lora(m, iteration=getattr(self, "_current_iteration", -1))
-        else:
-            if self.ema_params_lists is None:
-                student_param_list = []
-                teacher_param_list = []
-                for k in self.student.keys():
-                    for ms, mt in zip(self.student[k].parameters(), self.model_ema[k].parameters()):
-                        student_param_list += [ms]
-                        teacher_param_list += [mt]
-                self.ema_params_lists = (student_param_list, teacher_param_list)
-            else:
-                student_param_list, teacher_param_list = self.ema_params_lists
-            with torch.no_grad():
-                torch._foreach_mul_(teacher_param_list, m)
-                torch._foreach_add_(teacher_param_list, student_param_list, alpha=1 - m)
+        if self.ema_params_lists is None:
+            s_params, t_params = [], []
+            for k in self.student.keys():
+                for s_p, t_p in zip(
+                    self.student[k].parameters(),
+                    self.model_ema[k].parameters()
+                ):
+                    s_params.append(s_p)
+                    t_params.append(t_p)
+            self.ema_params_lists = (s_params, t_params)
 
-    def update_gram(self, m=0):
+        student_param_list, teacher_param_list = self.ema_params_lists
+        with torch.no_grad():
+            torch._foreach_mul_(teacher_param_list, m)
+            torch._foreach_add_(teacher_param_list, student_param_list, alpha=1 - m)
+
+    @torch.no_grad()
+    def gram_load_ema_teacher(self):
         if not self.has_gram_teacher:
             return
-        logger.info("Updating gram teacher with teacher weights.")
-        if self.gram_params_lists is None:
-            teacher_param_list = []
-            gramteacher_param_list = []
-            for k in self.gram_teacher.keys():
-                gt_params = dict(self.gram_teacher[k].named_parameters())
-                t_params = dict(self.teacher[k].named_parameters())
-                for name in gt_params:
-                    if name not in t_params:
-                        raise RuntimeError(
-                            f"Gram teacher param '{k}.{name}' not found in teacher"
-                        )
-                    if gt_params[name].shape != t_params[name].shape:
-                        raise RuntimeError(
-                            f"Shape mismatch for '{k}.{name}': "
-                            f"gram teacher {gt_params[name].shape} vs teacher {t_params[name].shape}"
-                        )
-                    gramteacher_param_list.append(gt_params[name])
-                    teacher_param_list.append(t_params[name])
-            self.gram_params_lists = (gramteacher_param_list, teacher_param_list)
-        else:
-            gramteacher_param_list, teacher_param_list = self.gram_params_lists
-
-        with torch.no_grad():
-            torch._foreach_mul_(gramteacher_param_list, m)
-            torch._foreach_add_(gramteacher_param_list, teacher_param_list, alpha=1 - m)
-
+        use_lora = getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora
+        skip_load_prefixes = ["dino_head.", "ibot_head."]
+        gram_state = {}
+        for k, v in self.model_ema.state_dict().items():
+            if any(k.startswith(prefix) for prefix in skip_load_prefixes):
+                continue
+            if use_lora:
+                if ".lora_A." in k or ".lora_B." in k:
+                    continue
+                if ".lora_embedding_" in k or ".lora_magnitude_vector" in k:
+                    continue
+                k = (k
+                    .replace("_checkpoint_wrapped_module.", "")
+                    .replace("backbone.base_model.model.", "backbone.")
+                    .replace(".base_layer.", "."))
+            gram_state[k] = v
+        self.gram_teacher.load_state_dict(gram_state)
+        self.gram_teacher.requires_grad_(False)
+        self.gram_teacher.eval()
+        self.gram_teacher_initialized = True
+    
     def build_data_augmentation_dino(self, cfg):
         return DataAugmentationDINO(
             cfg.crops.global_crops_scale,
@@ -884,83 +863,47 @@ class SSLMetaArch(nn.Module):
             logger.info(f"OPTIONS -- {name.upper()} -- frozen params: {total - trainable:,}")
 
     def _copy_student_to_ema(self):
-        if getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora:
-            self.model_ema.load_state_dict(self._student_state_dict_for_ema())
+        # Both student and teacher have identical structure (with or without LoRA)
+        self.model_ema.load_state_dict(self.student.state_dict())
+
+    def update_gram(self, m=0):
+        if not self.has_gram_teacher:
+            return
+        logger.info("Updating gram teacher with teacher weights.")
+        if self.gram_params_lists is None:
+            gramteacher_param_list = []
+            teacher_param_list = []
+            for k in self.gram_teacher.keys():
+                gt_params = dict(self.gram_teacher[k].named_parameters())
+                t_params_raw = dict(self.model_ema[k].named_parameters())
+                t_params_canonical = {}
+                for t_name, t_p in t_params_raw.items():
+                    if ".lora_A." in t_name or ".lora_B." in t_name:
+                        continue
+                    if ".lora_embedding_" in t_name or ".lora_magnitude_vector" in t_name:
+                        continue
+                    canonical = (t_name
+                        .replace("_checkpoint_wrapped_module.", "")
+                        .replace("base_model.model.", "")
+                        .replace(".base_layer", ""))
+                    t_params_canonical[canonical] = t_p
+                for name, gt_p in gt_params.items():
+                    if name not in t_params_canonical:
+                        raise RuntimeError(
+                            f"Gram teacher param '{k}.{name}' not found in EMA teacher "
+                            f"(canonical keys: {list(t_params_canonical.keys())[:5]}...)"
+                        )
+                    if gt_p.shape != t_params_canonical[name].shape:
+                        raise RuntimeError(
+                            f"Shape mismatch for '{k}.{name}': "
+                            f"gram {gt_p.shape} vs teacher {t_params_canonical[name].shape}"
+                        )
+                    gramteacher_param_list.append(gt_p)
+                    teacher_param_list.append(t_params_canonical[name])
+            self.gram_params_lists = (gramteacher_param_list, teacher_param_list)
         else:
-            self.model_ema.load_state_dict(self.student.state_dict())
+            gramteacher_param_list, teacher_param_list = self.gram_params_lists
 
-    def _student_state_dict_for_ema(self):
-        student_state_dict = self.student.state_dict()
-        if not (getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora):
-            return student_state_dict
-
-        # For the LoRA case, we need to merge the adapter weights into the base weights and convert to canonical parameter names before loading into the EMA teacher.
-        ema_state_dict = {}
-        for key, value in student_state_dict.items():
-            if ".lora_A." in key or ".lora_B." in key:
-                continue
-            if ".lora_embedding_" in key or ".lora_magnitude_vector" in key:
-                continue
-            key = key.replace("_checkpoint_wrapped_module.", "")
-            key = key.replace("backbone.base_model.model.", "backbone.")
-            key = key.replace(".base_layer.", ".")
-            ema_state_dict[key] = value
-        return ema_state_dict
-    
-    def _update_ema_lora(self, m, iteration=-1):
-        # LoRA case: merge the adapter into the student's base weights temporarily,
-        # then update the plain EMA teacher using canonical parameter names.
-        rank = distributed.get_rank()
-        logger.info(f"[Iter {iteration}, Rank {rank}] Updating EMA with LoRA merged into base weights and canonical names")
-        if self.ema_params_lists is None:
-            student_param_dict = {}
-            teacher_param_dict = dict(self.model_ema.named_parameters())
-
-            for name, student_param in self.student.named_parameters():
-                if ".lora_A." in name or ".lora_B." in name:
-                    continue
-                if ".lora_embedding_" in name or ".lora_magnitude_vector" in name:
-                    continue
-                canonical_name = name.replace("_checkpoint_wrapped_module.", "")
-                canonical_name = canonical_name.replace("backbone.base_model.model.", "backbone.")
-                canonical_name = canonical_name.replace(".base_layer.", ".")
-                if canonical_name not in teacher_param_dict:
-                    raise RuntimeError(
-                        f"Parameter '{canonical_name}' not found in EMA teacher while building LoRA EMA lists"
-                    )
-                teacher_param = teacher_param_dict[canonical_name]
-                if teacher_param.shape != student_param.shape:
-                    raise RuntimeError(
-                        f"Shape mismatch for '{canonical_name}': student {student_param.shape} vs teacher {teacher_param.shape}"
-                    )
-                student_param_dict[canonical_name] = student_param
-            self.ema_params_lists = (
-                [student_param_dict[name] for name in student_param_dict],
-                [teacher_param_dict[name] for name in student_param_dict],
-            )
-
-        student_param_list, teacher_param_list = self.ema_params_lists
         with torch.no_grad():
-            # Synchronize all ranks before merging: ensure all have finished forward/backward passes
-            torch.distributed.barrier()
-            
-            # Merge adapters, using FSDP.summon_full_params for sharded modules
-            # This temporarily unshardes the module so merge_adapter() can work with full tensors
-            for k in self.student.keys():
-                s_module = self.student[k]
-                if hasattr(s_module, "merge_adapter"):
-                    if isinstance(s_module, FSDP):
-                        # Module is FSDP-wrapped; unshard temporarily for merge
-                        with FSDP.summon_full_params(s_module):
-                            s_module.merge_adapter()
-                    else:
-                        # Module is not sharded; merge normally
-                        s_module.merge_adapter()
-            try:
-                torch._foreach_mul_(teacher_param_list, m)
-                torch._foreach_add_(teacher_param_list, student_param_list, alpha=1 - m)
-            finally:
-                for k in self.student.keys():
-                    s_module = self.student[k]
-                    if hasattr(s_module, "unmerge_adapter"):
-                        s_module.unmerge_adapter()
+            torch._foreach_mul_(gramteacher_param_list, m)
+            torch._foreach_add_(gramteacher_param_list, teacher_param_list, alpha=1 - m)

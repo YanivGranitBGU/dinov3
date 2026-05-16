@@ -47,6 +47,8 @@ assert torch.__version__ >= (2, 1)
 torch.backends.cuda.matmul.allow_tf32 = True  # pytorch 1.12 sets this to false by default
 torch.backends.cudnn.benchmark = False  # True
 
+# Constants
+ZERO = 0
 logger = logging.getLogger("dinov3")
 
 
@@ -487,33 +489,34 @@ def do_train(cfg, model, resume=False):
         teacher_temp_schedule,
         last_layer_lr_schedule,
     ) = build_schedulers(cfg)
+
+    # Multidistillation - mutltiple students in one model, but only save the teacher weights since the students can be re-initialized from the teacher at any time 
     if cfg.multidistillation.enabled:
         register_dont_save_hooks(
             model,
             dont_save=[k for k, _ in model.state_dict().items() if k.startswith("teacher")],
         )
+
+    # Initialize model weights and related components by calling `SSLMetaArch.init_weights()`:
+    # - Initialize student backbone weights (explicit initialization to avoid NaNs).
+    # - Initialize LoRA parameters if enabled in the config.
+    # - Initialize student DINO and iBOT heads.
+    # - Initialize loss-related buffers/centers (DINO / iBOT loss state).
+    # - Copy student weights to the EMA teacher and set teacher to eval / no-grad.
+    # - Optionally resume student weights from a teacher checkpoint and copy to EMA.
     model.init_weights()
-    start_iter = 0
-    if resume and (last_checkpoint_dir := find_latest_checkpoint(ckpt_dir)):
-        logger.info(f"Checkpoint found {last_checkpoint_dir}")
-        start_iter = (
-            load_checkpoint(
-                last_checkpoint_dir,
-                model=model,
-                optimizer=optimizer,
-                strict_loading=False,
-                process_group=process_subgroup,
-            )
-            + 1
-        )
+
     check_nan_parameters(model, stage_name="after_load_checkpoint")
+
+
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
+    start_iter = 0
     if cfg.multidistillation.enabled:
         global_batch_size = cfg.multidistillation.global_batch_size
     else:
         global_batch_size = cfg.train.batch_size_per_gpu * distributed.get_world_size()
-
+    
     # Build data loader
     data_loader = build_multi_resolution_data_loader_from_cfg(
         cfg=cfg,
@@ -529,11 +532,6 @@ def do_train(cfg, model, resume=False):
     gc.disable()
     gc.collect()
 
-    # Training loop (per-epoch so samplers can be reseeded per-epoch)
-    student = model.student
-    iteration = start_iter
-    start_epoch = start_iter // OFFICIAL_EPOCH_LENGTH
-    start_offset = start_iter % OFFICIAL_EPOCH_LENGTH
     num_gram_updates = 0
     if (
         cfg.gram.use_loss
@@ -548,21 +546,22 @@ def do_train(cfg, model, resume=False):
         logger.info(f"Gram was updated {num_gram_updates} times before iteration {start_iter}")
     consecutive_nan_count = 0
 
+    # Training loop
+    student = model.student                             
+    iteration = ZERO                              # Training step
     # Outer per-epoch loop so we can call sampler.set_epoch(epoch) deterministically
-    for epoch in range(start_epoch, cfg.optim.epochs):
+    for epoch in range(cfg.optim.epochs):
         # call set_epoch on sampler if available
         sampler = getattr(data_loader, "sampler", None)
+        logger.info(f"Epoch {epoch} started. Sampler: {sampler}")
         if sampler is not None and hasattr(sampler, "set_epoch"):
             sampler.set_epoch(epoch)
 
         # create a fresh iterator for this epoch so the sampler.__iter__ runs anew
         epoch_iter = iter(data_loader)
-        # if resuming mid-epoch, advance the iterator
-        if epoch == start_epoch and start_offset > 0:
-            epoch_iter = itertools.islice(epoch_iter, start_offset, None)
 
         # number of iterations to run in this epoch
-        epoch_iters = OFFICIAL_EPOCH_LENGTH - start_offset if epoch == start_epoch else OFFICIAL_EPOCH_LENGTH
+        epoch_iters = OFFICIAL_EPOCH_LENGTH
 
         for data in metric_logger.log_every(
             epoch_iter,
@@ -573,7 +572,7 @@ def do_train(cfg, model, resume=False):
         ):
             it = iteration
             data["global_batch_size"] = global_batch_size
-            maybe_save_transform_checks(cfg=cfg, data=data, iteration=it)
+            # maybe_save_transform_checks(cfg=cfg, data=data, iteration=it)
             if iteration > max_iter:
                 return
 
