@@ -11,14 +11,18 @@ import json
 import logging
 import math
 import os
+import subprocess
 import sys
 from functools import partial
 from pathlib import Path
-
+import time
 import torch
 import torch.distributed
 import torchvision.utils as tv_utils
 from torch.distributed._tensor import DTensor
+import psutil
+import wandb
+from omegaconf import open_dict
 
 import dinov3.distributed as distributed
 from dinov3.checkpointer import (
@@ -358,6 +362,79 @@ def do_test(cfg, model, iteration, process_group, do_low_freq=False):
         logger.info("Saved eval checkpoint: %s", ckpt_path)
 
 
+def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_dir: Path | None = None, keep_checkpoint=False):
+    """Evaluation entrypoint.
+
+    If `ckpt_dir` is provided we use it directly; otherwise we attempt
+    to extract the numeric id from `iteration` and build the ckpt dir.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    sbatch_script = repo_root / "dinov3" / "scripts" / "eval_ckpt_1gpu.sbatch"
+
+    # If caller provided a checkpoint directory, use it.
+    if ckpt_dir is not None:
+        ckpt_dir = Path(ckpt_dir)
+        if not ckpt_dir.exists():
+            logger.warning("do_evaluation: provided ckpt_dir does not exist: %s", ckpt_dir)
+            return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
+    else:
+        possible = Path(str(iteration))
+        if possible.exists() and possible.is_dir():
+            ckpt_dir = possible
+        else:
+            logger.warning(
+                "do_evaluation: no ckpt_dir provided and iteration is not a directory: %s; falling back to do_test",
+                iteration,
+            )
+            return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
+
+    if not sbatch_script.exists():
+        logger.warning("do_evaluation: sbatch script not found: %s", sbatch_script)
+        return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
+
+    run_name = getattr(cfg, "wandb_run_name", None) or f"DinoWithLora_{time.strftime('%Y%m%d-%H%M%S')}"
+    wandb_project = getattr(cfg, "wandb_project", "dinov3")
+    wandb_group = getattr(cfg, "wandb_group", "30EPOCHS_exp")
+    ckpt_name = ckpt_dir.name
+    export_vars = [
+        f"WANDB_PROJECT={wandb_project}",
+        f"WANDB_GROUP={wandb_group}",
+        # Single companion W&B run shared by all checkpoints of this training
+        # run; each eval appends one point at x=EVAL_ITERATION.
+        f"WANDB_NAME={run_name}_eval",
+        f"EVAL_ITERATION={ckpt_name}",
+        f"RESULT_FILENAME=eval_ucr_clsa_results_{ckpt_name}.json",
+        "DATASET=all",
+        "LINEAR_FINETUNE=true",
+        "USE_DATA_PARALLEL=false",
+        "DEVICE=cuda:0",
+        "ARCH=dinov3_vitl16",
+        f"DELETE_CHECKPOINT_AFTER_EVAL={'false' if keep_checkpoint else 'true'}",
+    ]
+
+    try:
+        logger.info("Submitting eval sbatch for checkpoint dir: %s", ckpt_dir)
+        submit_cmd = [
+            "sbatch",
+            "--parsable",
+            # singleton + per-training-run job name: eval jobs of one training
+            # run execute one at a time, so they never write the shared
+            # companion W&B run concurrently.
+            f"--job-name=eval_{run_name}",
+            "--dependency=singleton",
+            "--export=ALL," + ",".join(export_vars),
+            str(sbatch_script),
+            str(ckpt_dir),
+        ]
+        result = subprocess.run(submit_cmd, check=True, capture_output=True, text=True)
+        job_id = result.stdout.strip().splitlines()[-1].strip()
+        logger.info("Submitted eval job %s for %s", job_id, ckpt_dir)
+        return job_id
+    except Exception as e:
+        logger.exception("do_evaluation: sbatch submission failed: %s", e)
+        return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
+
+
 def build_data_loader_from_cfg(
     cfg,
     model,
@@ -474,7 +551,7 @@ def build_multi_resolution_data_loader_from_cfg(
     return data_loader
 
 
-def do_train(cfg, model, resume=False):
+def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None):
     process_subgroup = distributed.get_process_subgroup()
     ckpt_dir = Path(cfg.train.output_dir, "ckpt").expanduser()
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -508,6 +585,22 @@ def do_train(cfg, model, resume=False):
 
     check_nan_parameters(model, stage_name="after_load_checkpoint")
 
+    # Save initial checkpoint (iteration 0) before training starts
+    # This ensures a snapshot of the initialized model + optimizer is available.
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        # synchronization may not be available on CPU-only runs
+        pass
+    save_checkpoint(
+        ckpt_dir / "0",
+        iteration=0,
+        model=model,
+        optimizer=optimizer,
+        overwrite=True,
+        process_group=process_subgroup,
+    )
+
 
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
@@ -528,8 +621,30 @@ def do_train(cfg, model, resume=False):
     logger.info("Starting training from iteration %d", start_iter)
     metrics_file = os.path.join(cfg.train.output_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
-    # Manual garbage collection
-    gc.disable()
+    # Initialize Weights & Biases on main process (optional)
+    try:
+        if distributed.is_main_process():
+            # Prefer explicit run name from config, else build one with timestamp
+            run_name = getattr(cfg, "wandb_run_name", None)
+            if not run_name:
+                run_name = f"DinoWithLora_{time.strftime('%Y%m%d-%H%M%S')}"
+            # Persist so do_evaluation() reuses the same name for all eval jobs
+            # of this run instead of minting a new timestamp per checkpoint.
+            with open_dict(cfg):
+                cfg.wandb_run_name = run_name
+
+            wandb.init(
+                project=getattr(cfg, "wandb_project", "dinov3"),
+                name=run_name,
+                group=getattr(cfg, "wandb_group", "30EPOCHS_exp"),
+                config={
+                    "batch_size_per_gpu": cfg.train.batch_size_per_gpu,
+                    "global_batch_size": global_batch_size,
+                },
+            )
+    except Exception:
+        # don't fail training if wandb isn't available or init fails
+        pass
     gc.collect()
 
     num_gram_updates = 0
@@ -568,18 +683,13 @@ def do_train(cfg, model, resume=False):
             print_freq=10,
             header=f"Training epoch {epoch}",
             n_iterations=epoch_iters,
-            start_iteration=iteration,
+            start_iteration=0,
         ):
             it = iteration
             data["global_batch_size"] = global_batch_size
             # maybe_save_transform_checks(cfg=cfg, data=data, iteration=it)
             if iteration > max_iter:
                 return
-
-            # Garbage collection (trigger manually so it happens on all ranks at the same time)
-            if (iteration + 1) % 150 == 0:
-                logger.info("Garbage collection")
-                gc.collect()
 
             if cfg.gram.use_loss and model.gram_it_load_ema_teacher == it:
                 logger.info(f"Loading EMA teacher into Gram teacher before iteration {it}")
@@ -597,6 +707,40 @@ def do_train(cfg, model, resume=False):
             optimizer.zero_grad(set_to_none=True)
             total_loss, metrics_dict = model.forward_backward(data, teacher_temp=teacher_temp, iteration=it)
 
+            # --- DIAGNOSTIC: check post_forward_order growth ---
+
+            if it % 100 == 0 and op_dispatchers:
+                try:
+                    for dispatcher in op_dispatchers:
+                        # propagate_op_sharding is a LocalLRUCache wrapper; the
+                        # functools cache lives on its .cache attribute
+                        prop_cache = dispatcher.sharding_propagator.propagate_op_sharding.cache
+                        if distributed.is_main_process():
+                            logger.info(f"[iter {it}] sharding prop cache before clear: {prop_cache.cache_info()}")
+                        prop_cache.cache_clear()
+                except Exception as e:
+                    if distributed.is_main_process():
+                        logger.warning(f"[iter {it}] Failed to clear sharding propagator cache: {e}")
+
+            if it % 100 == 0 and distributed.is_main_process():
+                import tracemalloc
+                # one-time start
+                if it == 0:
+                    tracemalloc.start()
+                else:
+                    snapshot = tracemalloc.take_snapshot()
+                    top = snapshot.statistics("lineno")[:5]
+                    for stat in top:
+                        logger.info(f"[MALLOC iter {it}] {stat}")
+            # --- END DIAGNOSTIC ---
+
+            # DEBUG: check for leaked tensors
+            # Detach to free computation graph
+            total_loss = total_loss.detach()
+            metrics_dict = {
+                k: v.detach().item() if isinstance(v, torch.Tensor) else v
+                for k, v in metrics_dict.items()
+            }
             # Gradient clipping
             if cfg.optim.clip_grad:
                 for k, v in student.items():
@@ -626,7 +770,8 @@ def do_train(cfg, model, resume=False):
                 op=torch.distributed.ReduceOp.AVG,
                 group=distributed.get_process_subgroup(),
             )
-            metrics_dict = dict(zip(metrics_dict.keys(), metrics_values))
+            # metrics_dict = dict(zip(metrics_dict.keys(), metrics_values)) # change to the  next line due to memory leak
+            metrics_dict = {k: v.item() for k, v in zip(metrics_dict.keys(), metrics_values)}
             if total_loss_all_ranks.isnan().any():
                 consecutive_nan_count += 1
                 which_ranks = total_loss_all_ranks.isnan().nonzero().flatten().tolist()
@@ -642,7 +787,6 @@ def do_train(cfg, model, resume=False):
                 consecutive_nan_count = 0
             # Step optimizer
             optimizer.step()
-            model._current_iteration = it
             model.update_ema(mom)
 
             # [GRAM] Update gram teacher when using gram teacher and frequent updates
@@ -664,12 +808,33 @@ def do_train(cfg, model, resume=False):
             metric_logger.update(last_layer_lr=last_layer_lr)
             metric_logger.update(total_loss=total_loss, **metrics_dict)
 
+            # Log aggregated RAM usage (sum of RSS across ranks) to W&B
+            try:
+                rss = psutil.Process().memory_info().rss
+                if torch.distributed.is_initialized():
+                    rss_tensor = torch.tensor([rss], device=total_loss.device, dtype=torch.float64)
+                    torch.distributed.all_reduce(rss_tensor, op=torch.distributed.ReduceOp.SUM)
+                    if distributed.is_main_process():
+                        total_ram_gb = float(rss_tensor.item()) / (1024 ** 3)
+                        try:
+                            wandb.log({"ram_job_gb": total_ram_gb}, step=iteration)
+                        except Exception:
+                            pass
+                else:
+                    # single-process: log local RSS
+                    total_ram_gb = rss / (1024 ** 3)
+                    try:
+                        wandb.log({"ram_job_gb": total_ram_gb}, step=iteration)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             # Submit evaluation jobs
             if (
                 cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
                 # and iteration != max_iter - 1
             ):
-                do_test(cfg, model, f"training_{iteration}", process_group=process_subgroup)
+                do_evaluation(cfg, model, f"training_{iteration}", process_group=process_subgroup)
                 torch.cuda.synchronize()
 
             # Checkpointing
@@ -683,6 +848,23 @@ def do_train(cfg, model, resume=False):
                     overwrite=True,
                     process_group=process_subgroup,
                 )
+                # Run evaluation after saving checkpoint (only on subgroup main process)
+                if distributed.is_subgroup_main_process():
+                    try:
+                        # No further save fits before max_iter -> this is the final
+                        # checkpoint; tell the eval job not to delete it.
+                        is_last_checkpoint = iteration + cfg.checkpointing.period > max_iter
+                        do_evaluation(
+                            cfg,
+                            model,
+                            f"checkpoint_{iteration}",
+                            process_group=process_subgroup,
+                            ckpt_dir=(ckpt_dir / str(iteration)),
+                            keep_checkpoint=is_last_checkpoint,
+                        )
+                        torch.cuda.synchronize()
+                    except Exception:
+                        logger.exception("Evaluation after checkpoint failed")
                 if distributed.is_subgroup_main_process():
                     keep_last_n_checkpoints(ckpt_dir, cfg.checkpointing.max_to_keep)
                     if "keep_every" in cfg.checkpointing and (iteration + 1) % cfg.checkpointing.keep_every == 0:
@@ -701,6 +883,7 @@ def do_train(cfg, model, resume=False):
 
 
 def main(argv=None):
+    logger.info(f"PyTorch version: {torch.__version__}")
     if argv is None:
         args = get_args_parser().parse_args()
     else:
@@ -731,6 +914,78 @@ def main(argv=None):
         model = meta_arch(cfg)
     logger.info(f"Model before distributed:\n{model}")
     model.prepare_for_distributed_training()
+
+    ### DTENSOR LEAK FIX - START
+    try:
+        from torch.distributed.tensor._dispatch import OpDispatcher
+        from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+        from torch.distributed.tensor.placement_types import Replicate
+
+        _replication_spec_cache = {}
+
+        def _cached_try_replicate_spec_for_scalar_tensor(self, op_call, tensor_arg, compute_mesh):
+            key = (
+                id(compute_mesh),
+                tuple(tensor_arg.shape),
+                tensor_arg.stride(),
+                tensor_arg.dtype,
+            )
+            if key not in _replication_spec_cache:
+                _replication_spec_cache[key] = DTensorSpec(
+                    compute_mesh,
+                    (Replicate(),) * compute_mesh.ndim,
+                    tensor_meta=TensorMeta(
+                        shape=tensor_arg.shape,
+                        stride=tensor_arg.stride(),
+                        dtype=tensor_arg.dtype,
+                    ),
+                )
+            return _replication_spec_cache[key]
+
+
+        OpDispatcher._try_replicate_spec_for_scalar_tensor = _cached_try_replicate_spec_for_scalar_tensor
+        logger.info("Applied DTensor replication spec cache patch to fix memory leak")
+    except Exception as e:
+        logger.warning(f"DTensor leak patch failed to apply: {e} — continuing without patch")    
+    ### DTENSOR LEAK FIX - END
+
+    ### FSDP2 INFERENCE POST-FORWARD LEAK FIX - START
+    # FSDP2 records every post-forward in comm_ctx.post_forward_order /
+    # _post_forward_indices and only clears them in the root post-backward
+    # callback. The EMA/Gram teachers run forward under no_grad and never
+    # run backward, so these lists grow unboundedly (leaks on every rank).
+    try:
+        from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+
+        _orig_record_post_forward = FSDPParamGroup._record_post_forward
+
+        def _record_post_forward_if_grad(self, *args, **kwargs):
+            # The recording only exists to drive backward prefetching; under
+            # no_grad there is no backward, so recording would never be consumed.
+            if not torch.is_grad_enabled():
+                return
+            _orig_record_post_forward(self, *args, **kwargs)
+
+        FSDPParamGroup._record_post_forward = _record_post_forward_if_grad
+        logger.info("Applied FSDP2 patch: skip post-forward recording under no_grad")
+    except Exception as e:
+        logger.warning(f"FSDP2 post-forward leak patch failed to apply: {e}")
+    ### FSDP2 INFERENCE POST-FORWARD LEAK FIX - END
+
+    ### SHARDING PROP CACHE CLEAR - START
+    # DTensor.\_op_dispatcher is a class-attribute singleton created at import
+    # time, so hooking OpDispatcher.__init__ never captures it. Reference the
+    # singleton directly; its propagate_op_sharding cache is lru_cache(None)
+    # (unbounded) and is cleared periodically in the training loop.
+    try:
+        from torch.distributed.tensor import DTensor
+        _op_dispatchers = [DTensor._op_dispatcher]
+        logger.info("Tracking DTensor op dispatcher singleton for periodic cache clearing")
+    except Exception as e:
+        _op_dispatchers = []
+        logger.warning(f"OpDispatcher hook failed: {e}")
+### SHARDING PROP CACHE CLEAR - END
+
     # Fill all values with `nans` so that we identify
     # non-initialized values
     model._apply(
@@ -750,8 +1005,8 @@ def main(argv=None):
             .get("iteration", -1)
             + 1
         )
-        return do_test(cfg, model, f"manual_{iteration}")
-    do_train(cfg, model, resume=not args.no_resume)
+        return do_evaluation(cfg, model, f"manual_{iteration}")
+    do_train(cfg, model, resume=not args.no_resume, fsdp_param_groups=[], op_dispatchers=_op_dispatchers )
 
 def check_nan_parameters(model, stage_name: str):
     """Check all model parameters for NaN values and log findings."""
