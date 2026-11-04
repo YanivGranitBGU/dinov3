@@ -42,6 +42,17 @@ ibot:
   head_norm_last_layer: false
   head_nlayers: 3
   head_hidden_dim: 2048
+band:
+  # Auxiliary band-level DINO loss (dinov3/train/band_loss.py): one DINO head per B4 band
+  # (magnitude strip + 3 wavelet-scale ranges), bands defined by ABSOLUTE scale position via
+  # each view's crop geometry, masked when a view covers < min_cover of a band.
+  # Requires crops.band_frac > 0 (BandAwareResizedCrop).
+  enabled: false
+  loss_weight: 0.25  # per band; 4 bands sum to the CLS DINO loss weight
+  head_n_prototypes: 8192
+  bounds: [0.314, 0.695]  # body-fraction edges == B4 patch rows 1-4 / 5-9 / 10-13 at 224px
+  min_cover: 0.5
+  global_only: false  # true: band loss on global<->global pairs only (local crops masked out)
 gram:
   use_loss: false # (bool) if true gram is used, else not
   compute_stats: false # (bool): if true compute auxilliary stats
@@ -62,25 +73,45 @@ gram:
   global_teacher_resize_antialias: false  # Whether to use antialiasing when resizing the outputs of the gram teacher
   loss_weight_schedule: null  # (dict): If not None, use a schedule for the loss weight instead of `loss_weight`
 train:
-  batch_size_per_gpu: 64
-  dataset_path: ImageNet:split=TRAIN
+  batch_size_per_gpu: 16
+  # UCR univariate TRAIN splits (130 datasets, 60,675 series). Each series is one
+  # grayscale image replicated to RGB, so univariate needs no special handling.
+  # Was the UEA multivariate root (13 datasets, 361,859 channel-series); switched
+  # to test whether matching the eval distribution beats raw corpus size. NOTE:
+  # this makes UCR evaluation in-domain rather than zero-shot, so its numbers are
+  # a diagnostic and are NOT comparable to the MantisV2 tables.
+  # `root` accepts a comma-separated list if you want both archives merged.
+  dataset_path: UCRDelayEmbedding:root=/home/yanivgra/Frequency-masked-Embedding-Inference/datasets_clsa/UCR_CLSA:split=TRAIN:image_mode=morlet
   data_config: null
   output_dir: .
   saveckp_freq: 20
   seed: 0
-  num_workers: 10
+  num_workers: 16
   OFFICIAL_EPOCH_LENGTH: 1250
-  monitor_gradient_norm: false
+  # Dataset-balancing temperature for BalancedDistributedSampler:
+  # share ∝ count**power. 1.0 = natural (unbalanced), 0.0 = equal shares, 0.5 = sqrt middle ground.
+  sampler_balance_power: 0.5
+  # true (default, upstream behaviour): each epoch is an i.i.d. draw WITH replacement,
+  # so a series can repeat within an epoch and ~39% of the corpus is unseen per pass.
+  # false: sweep a fresh permutation of the whole corpus instead -- every series is
+  # visited exactly once before any repeat, and the corpus reshuffles when exhausted.
+  sampler_replacement: true
+  monitor_gradient_norm: true
   chunk_schedule: []
   use_teacher_head: true
   learn_from_teacher_tokens: false
   centering: "sinkhorn_knopp" # or "sinkhorn_knopp"
   checkpointing: false
   checkpointing_full: false  # aggressive checkpointing
-  compile: true
+  compile: false # was true
   cudagraphs: false
   sharded_eval_checkpoint: false
   cache_dataset: false
+  transform_checks:
+    enabled: false
+    every_iters: 200
+    num_samples: 8
+    output_subdir: transform_checks
 student:
   arch: vit_large
   patch_size: 16
@@ -89,13 +120,13 @@ student:
   pretrained_weights: ''
   ffn_layer: "mlp"
   ffn_ratio: 4.0
-  resume_from_teacher_chkpt: ""
+  resume_from_teacher_chkpt: "/home/yanivgra/dinov3/dinov3/checkpoints/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth"
   qkv_bias: true
   proj_bias: true
   ffn_bias: true
   norm_layer: "layernorm"
-  n_storage_tokens: 0
-  mask_k_bias: false
+  n_storage_tokens: 4
+  mask_k_bias: true
   untie_cls_and_patch_norms: false  # If true, use separate norms for CLS/reg and patch/mask tokens
   untie_global_and_local_cls_norm: false  # If true, use separate norms for local and global crop CLS token during training
   in_chans: 3
@@ -131,8 +162,8 @@ optim:
   optimizer: adamw
   weight_decay: 0.04
   weight_decay_end: 0.4
-  lr: 0.001
-  warmup_epochs: 10
+  lr: 0.0001
+  warmup_epochs: 0
   min_lr: 1.0e-06
   schedule_trunc_extra: 0.0  # Compute the schedule for (1 + schedule_trunc_extra) steps and truncate, .25 is a good choice
   clip_grad: 3.0
@@ -160,6 +191,24 @@ crops:
   localcrops_subset_of_globalcrops: false
   share_color_jitter: false
   horizontal_flips: true
+  # Set true when the RGB channels are distinct signed quantities rather than a color,
+  # i.e. whenever the dataset runs with morlet_channels=phase ([log1p|W|, Re, Im]).
+  # Disables the channel-mixing/inverting augmentations (saturation, hue, grayscale,
+  # solarize); brightness/contrast stay on. No-op for replicated grayscale images.
+  preserve_channel_semantics: false
+  # Crop only along time, keeping every wavelet scale: RandomResizedCrop
+  # otherwise rescales the frequency axis too, teaching invariance to a
+  # property that is often the label. See TimeAxisResizedCrop.
+  time_axis_crops: false
+  # false drops the brightness/contrast jitter as well. Needed whenever the image
+  # carries a magnitude_band, where the pixel value IS the encoded measurement and a
+  # random gain corrupts it. Harmless to leave true for plain scalograms.
+  photometric_jitter: true
+  # Fraction of image height occupied by the magnitude band (16/256 = 0.0625). > 0 switches
+  # the crop to BandAwareResizedCrop: the body is cropped in 2D as usual and the band is
+  # sliced to that crop's own time window, so every view carries a band and no two views
+  # carry the same one.
+  band_frac: 0.0
   gram_teacher_no_distortions: false  # If True, no distortions are applied to gram teacher crops
   rgb_mean:
   - 0.485
@@ -177,10 +226,22 @@ evaluation:
     high_freq: benchmark_high_frequency.yaml  # More often
     low_freq: benchmark_low_frequency.yaml  # Less often
 checkpointing:
-  period: 3750
-  max_to_keep: 3
+  period: 1250
+  max_to_keep: null  # null = keep every checkpoint (see keep_last_n_checkpoints)
   keep_every: 99999999999999999  # Save a checkpoint every N iterations, regardless of max_to_keep and period
-
+lora:
+  use_lora: true
+  # The 7 runs the current results rest on all trained at r=256/alpha=64 (log1p seeds
+  # 21653986/22126124/22126125, |W|^0.25 seeds 22182103/22182104/22182547, band 22230921).
+  # This file was briefly edited to 128/32 after they launched, which would have halved the
+  # budget under the next run without changing anything it was compared against. The saved
+  # output/job<id>/config.yaml is the authority on what a baseline was -- not this file.
+  r: 256
+  alpha: 64
+  dropout: 0.1
+  target_modules: ["qkv", "proj"]  # attention layers in ViT
+  freeze_base: true  # false = pre-2026-08-15 behaviour (full fine-tune, 268M trainable)
+  trainable_modules: ["patch_embed"]  # opted back in despite freeze_base
 # Example of constant schedules with schedules v2
 # # schedules:
 # #   lr:

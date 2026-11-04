@@ -17,8 +17,10 @@ from dinov3.configs import get_default_config
 from dinov3.data import DataAugmentationDINO
 from dinov3.fsdp.ac_compile_parallelize import ac_compile_parallelize
 from dinov3.layers.dino_head import DINOHead
+from dinov3.layers.loralinear import apply_manual_lora
 from dinov3.loss import DINOLoss, GramLoss, KoLeoLoss, KoLeoLossDistributed, iBOTPatchLoss
 from dinov3.models import build_model_from_cfg
+from dinov3.train.band_loss import BandHeads, band_row_weights, masked_dino_loss, pool_bands
 from dinov3.train.cosine_lr_scheduler import linear_warmup_cosine_decay
 from dinov3.train.param_groups import fuse_params_groups, get_params_groups_with_decay_fsdp
 from dinov3.utils import count_parameters
@@ -54,6 +56,9 @@ class SSLMetaArch(nn.Module):
         gc.collect()
         gram_backbone, _ = build_model_from_cfg(cfg, only_teacher=True)
         logger.info(f"Number of parameters: {count_parameters(student_backbone)}")
+        if getattr(cfg, "lora", None) and cfg.lora.use_lora:
+            student_backbone = self.apply_lora(student_backbone)
+            teacher_backbone = self.apply_lora(teacher_backbone)
         student_model_dict["backbone"] = student_backbone
         teacher_model_dict["backbone"] = teacher_backbone
         gram_model_dict["backbone"] = gram_backbone
@@ -124,6 +129,25 @@ class SSLMetaArch(nn.Module):
         student_model_dict["ibot_head"] = ibot_head_class()
         teacher_model_dict["ibot_head"] = ibot_head_class()
         self.ibot_patch_loss = iBOTPatchLoss(cfg.ibot.head_n_prototypes)
+
+        # Band heads: one DINO head per B4 band (magnitude strip + 3 scale ranges). See band_loss.py.
+        band_cfg = cfg.get("band", None)
+        self.band_enabled = bool(band_cfg is not None and band_cfg.enabled)
+        if self.band_enabled:
+            assert cfg.crops.band_frac > 0, "band loss needs BandAwareResizedCrop (crops.band_frac > 0) for geometry"
+            logger.info(f"OPTIONS -- BAND -- {OmegaConf.to_container(band_cfg)}")
+            band_head_class = partial(
+                DINOHead,
+                in_dim=embed_dim,
+                out_dim=band_cfg.head_n_prototypes,
+                hidden_dim=cfg.dino.head_hidden_dim,
+                bottleneck_dim=cfg.dino.head_bottleneck_dim,
+                nlayers=cfg.dino.head_nlayers,
+            )
+            # In BOTH dicts: update_ema and get_params_groups iterate student.keys().
+            student_model_dict["band_heads"] = BandHeads(band_head_class)
+            teacher_model_dict["band_heads"] = BandHeads(band_head_class)
+            self.band_loss = DINOLoss(band_cfg.head_n_prototypes)  # used for its Sinkhorn-Knopp + student_temp
 
         # Build student and teacher models
         self.student = nn.ModuleDict(student_model_dict)
@@ -260,6 +284,16 @@ class SSLMetaArch(nn.Module):
                 f"OPTIONS -- global crops GRAM teacher resize antialias: {cfg.gram.global_teacher_resize_antialias}"
             )
 
+        # LORA
+        if getattr(cfg, "lora", None) and cfg.lora.use_lora:
+            logger.info("OPTIONS -- LORA is enabled")
+            logger.info(f"OPTIONS -- LORA -- r: {cfg.lora.r}")
+            logger.info(f"OPTIONS -- LORA -- alpha: {cfg.lora.alpha}")
+            logger.info(f"OPTIONS -- LORA -- target_modules: {list(cfg.lora.target_modules)}")
+        else:
+            logger.info("OPTIONS -- LORA is disabled")
+        self._log_parameter_stats()
+
     def _setup_distillation(self):
         logger.info(f"Performing distillation from {self.cfg.distillation.full_cfg_path}")
 
@@ -300,11 +334,17 @@ class SSLMetaArch(nn.Module):
     def init_weights(self) -> None:
         # All weights are set to `nan` to ensure we initialize everything explicitly
         self.student.backbone.init_weights()
+        if getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora:
+            self._init_lora_parameters()
         self.student.dino_head.init_weights()
         self.student.ibot_head.init_weights()
         self.dino_loss.init_weights()
         self.ibot_patch_loss.init_weights()
-        self.model_ema.load_state_dict(self.student.state_dict())
+        if self.band_enabled:
+            # Parameters start as NaN (see the comment above); every new head must be initialised.
+            self.student.band_heads.init_weights()
+            self.band_loss.init_weights()
+        self._copy_student_to_ema()
         if self.has_gram_teacher:
             if self.gram_ckpt is not None:
                 logger.info(f"Loading pretrained weights from {self.gram_ckpt}")
@@ -314,6 +354,7 @@ class SSLMetaArch(nn.Module):
                     skip_load_keys=[
                         "dino_head",
                         "ibot_head",
+                        "band_heads",
                         "dino_loss.center",
                         "ibot_patch_loss.center",
                     ],
@@ -334,7 +375,7 @@ class SSLMetaArch(nn.Module):
                 keys_not_sharded=["backbone.rope_embed.periods", "qkv.bias_mask"],
                 process_group=distributed.get_process_subgroup(),
             )
-            self.model_ema.load_state_dict(self.student.state_dict())
+            self._copy_student_to_ema()
         if self.cfg.distillation.enabled:
             if self.cfg.distillation.checkpoint_path != "ignore":
                 logger.info(f"Loading teacher to distil from : {self.cfg.distillation.checkpoint_path}")
@@ -422,6 +463,13 @@ class SSLMetaArch(nn.Module):
             masks_weight=masks_weight,
             iteration=iteration,
         )
+
+        if self.band_enabled:
+            band_total, band_dict = self.compute_band_loss(
+                data, teacher_global, student_global, student_local, teacher_temp=teacher_temp
+            )
+            loss_accumulator = loss_accumulator + band_total
+            loss_dict |= band_dict
 
         self.backprop_loss(loss_accumulator)
 
@@ -581,6 +629,61 @@ class SSLMetaArch(nn.Module):
 
         return global_out, local_out
 
+    def compute_band_loss(self, data, teacher_global, student_global, student_local, *, teacher_temp):
+        """Auxiliary DINO loss on the 4 B4 band means, masked by per-view band coverage."""
+        bcfg = self.cfg.band
+        ps = self.cfg.student.patch_size
+        common = {
+            "patch_size": ps,
+            "band_frac": self.cfg.crops.band_frac,
+            "bounds": tuple(bcfg.bounds),
+            "min_cover": bcfg.min_cover,
+        }
+        g_patch = student_global["patch_pre_head"]  # [2, B, P, D]
+        l_patch = student_local["patch_pre_head"]  # [n_local, B, P_l, D]
+        n_g, B = g_patch.shape[:2]
+        n_l = l_patch.shape[0]
+        g_size = self.cfg.crops.global_crops_size
+        l_size = self.cfg.crops.local_crops_size
+        g_geom = data["global_crops_geom"].cuda(non_blocking=True)
+        l_geom = data["local_crops_geom"].cuda(non_blocking=True)
+        g_w, g_valid = band_row_weights(g_geom, n_rows=g_size // ps, crop_size=g_size, **common)
+        l_w, l_valid = band_row_weights(l_geom, n_rows=l_size // ps, crop_size=l_size, **common)
+        if bcfg.global_only:
+            # Local crops cover a band only ~1/3 of the time; masking them (rather than skipping the
+            # forward) leaves the band heads' FSDP call pattern unchanged and only global<->global pairs.
+            l_valid = torch.zeros_like(l_valid)
+
+        s_g = pool_bands(g_patch.flatten(0, 1), g_w)  # [2B, 4, D]
+        s_l = pool_bands(l_patch.flatten(0, 1), l_w)  # [n_l B, 4, D]
+        with torch.no_grad():
+            t_g = pool_bands(teacher_global["patch_pre_head"].flatten(0, 1), g_w)  # [2B, 4, D]
+
+        s_valid = torch.cat([g_valid, l_valid], 0).unflatten(0, (n_g + n_l, B))  # [S, B, 4]
+        t_valid = g_valid.unflatten(0, (n_g, B))  # [T, B, 4]
+        with torch.no_grad():
+            t_logits_all = self.teacher.band_heads([t_g[:, k] for k in range(4)])
+        s_logits_all = self.student.band_heads([torch.cat([s_g[:, k], s_l[:, k]], 0) for k in range(4)])
+        total, out = 0.0, {}
+        for k, name in enumerate(("mag", "b1", "b2", "b3")):
+            with torch.no_grad():
+                t_probs = self.band_loss.sinkhorn_knopp_teacher(t_logits_all[k], teacher_temp=teacher_temp)
+            s_logits = s_logits_all[k]
+            loss_k, n_pairs = masked_dino_loss(
+                s_logits.unflatten(0, (n_g + n_l, B)),
+                t_probs.unflatten(0, (n_g, B)),
+                s_valid[..., k],
+                t_valid[..., k],
+                student_temp=self.band_loss.student_temp,
+                n_diag=n_g,
+            )
+            total = total + bcfg.loss_weight * loss_k
+            out[f"band_{name}_loss"] = loss_k
+            out[f"band_{name}_pairs"] = n_pairs
+        out["band_valid_frac_global"] = g_valid.float().mean()
+        out["band_valid_frac_local"] = l_valid.float().mean()
+        return total, out
+
     def compute_losses(
         self,
         *,
@@ -683,21 +786,6 @@ class SSLMetaArch(nn.Module):
 
         return loss_accumulator, loss_dict
 
-    @torch.no_grad()
-    def gram_load_ema_teacher(self):
-        if self.has_gram_teacher:
-            skip_load_prefixes = ["dino_head.", "ibot_head."]
-            self.gram_teacher.load_state_dict(
-                {
-                    k: v
-                    for k, v in self.model_ema.state_dict().items()
-                    if not any(k.startswith(prefix) for prefix in skip_load_prefixes)
-                }
-            )
-            self.gram_teacher.requires_grad_(False)
-            self.gram_teacher.eval()
-            self.gram_teacher_initialized = True
-
     def train(self):
         super().train()
         self.teacher.eval()
@@ -712,37 +800,37 @@ class SSLMetaArch(nn.Module):
 
     def update_ema(self, m):
         if self.ema_params_lists is None:
-            student_param_list = []
-            teacher_param_list = []
+            s_params, t_params = [], []
             for k in self.student.keys():
-                for ms, mt in zip(self.student[k].parameters(), self.model_ema[k].parameters()):
-                    student_param_list += [ms]
-                    teacher_param_list += [mt]
-            self.ema_params_lists = (student_param_list, teacher_param_list)
-        else:
-            student_param_list, teacher_param_list = self.ema_params_lists
+                for s_p, t_p in zip(self.student[k].parameters(), self.model_ema[k].parameters()):
+                    s_params.append(s_p)
+                    t_params.append(t_p)
+            self.ema_params_lists = (s_params, t_params)
+
+        student_param_list, teacher_param_list = self.ema_params_lists
         with torch.no_grad():
             torch._foreach_mul_(teacher_param_list, m)
             torch._foreach_add_(teacher_param_list, student_param_list, alpha=1 - m)
 
-    def update_gram(self, m=0):
+    @torch.no_grad()
+    def gram_load_ema_teacher(self):
         if not self.has_gram_teacher:
             return
-        logger.info("Updating gram teacher with teacher weights.")
-        if self.gram_params_lists is None:
-            teacher_param_list = []
-            gramteacher_param_list = []
-            for k in self.gram_teacher.keys():
-                for mgt, mt in zip(self.gram_teacher[k].parameters(), self.teacher[k].parameters()):
-                    gramteacher_param_list += [mgt]
-                    teacher_param_list += [mt]
-            self.gram_params_lists = (gramteacher_param_list, teacher_param_list)
-        else:
-            gramteacher_param_list, teacher_param_list = self.gram_params_lists
-
-        with torch.no_grad():
-            torch._foreach_mul_(gramteacher_param_list, m)
-            torch._foreach_add_(gramteacher_param_list, teacher_param_list, alpha=1 - m)
+        use_lora = getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora
+        skip_load_prefixes = ["dino_head.", "ibot_head.", "band_heads."]
+        gram_state = {}
+        for k, v in self.model_ema.state_dict().items():
+            if any(k.startswith(prefix) for prefix in skip_load_prefixes):
+                continue
+            if use_lora:
+                if ".lora_A" in k or ".lora_B" in k:  # skip LoRA matrices
+                    continue
+                k = k.replace("_checkpoint_wrapped_module.", "")  # FSDP wrapper cleanup only
+            gram_state[k] = v
+        self.gram_teacher.load_state_dict(gram_state)
+        self.gram_teacher.requires_grad_(False)
+        self.gram_teacher.eval()
+        self.gram_teacher_initialized = True
 
     def build_data_augmentation_dino(self, cfg):
         return DataAugmentationDINO(
@@ -756,6 +844,10 @@ class SSLMetaArch(nn.Module):
             local_crops_subset_of_global_crops=cfg.crops.localcrops_subset_of_globalcrops,
             share_color_jitter=cfg.crops.share_color_jitter,
             horizontal_flips=cfg.crops.horizontal_flips,
+            preserve_channel_semantics=cfg.crops.preserve_channel_semantics,
+            time_axis_crops=cfg.crops.time_axis_crops,
+            photometric_jitter=cfg.crops.photometric_jitter,
+            band_frac=cfg.crops.band_frac,
             mean=cfg.crops.rgb_mean,
             std=cfg.crops.rgb_std,
         )
@@ -818,3 +910,102 @@ class SSLMetaArch(nn.Module):
             catted = catted.narrow(dim=over_dim, start=0, length=global_batch_size)
 
         return catted.chunk(subgroup_size, dim=over_dim)[distributed.get_subgroup_rank()].clone()
+
+    def apply_lora(self, model: nn.Module) -> nn.Module:
+        cfg = self.cfg
+        model = apply_manual_lora(
+            model,
+            target_modules=list(cfg.lora.target_modules),
+            rank=cfg.lora.r,
+            alpha=cfg.lora.alpha,
+            dropout=cfg.lora.dropout,
+        )
+        if getattr(cfg.lora, "freeze_base", True):
+            model = self._freeze_lora_base(model)
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        logger.info("Manual LoRA applied: trainable params %s / %s", f"{trainable:,}", f"{total:,}")
+        return model
+
+    def _freeze_lora_base(self, model: nn.Module) -> nn.Module:
+        """Freeze every backbone weight the adapters did not replace.
+
+        `apply_manual_lora` freezes only the layers it wraps, so without this the
+        MLPs keep training at full rank and the run is a full fine-tune.
+        `lora.trainable_modules` opts substrings back in.
+        """
+        keep = tuple(getattr(self.cfg.lora, "trainable_modules", None) or ())
+        frozen = 0
+        for name, param in model.named_parameters():
+            if ".lora_A" in name or ".lora_B" in name:
+                continue
+            if any(k in name for k in keep):
+                # requires_grad_(True), not `continue`: LoRALinear.__init__ already
+                # froze the base weight of every layer it wrapped, so merely skipping
+                # here leaves qkv/proj/fc1/fc2 frozen and only frees the norms and
+                # layerscale gammas LoRA does not wrap. patch_embed worked by luck --
+                # it is a Conv2d and was never wrapped.
+                param.requires_grad_(True)
+                continue
+            param.requires_grad_(False)
+            frozen += param.numel()
+        logger.info("LoRA base frozen: %s params (kept trainable: %s)", f"{frozen:,}", list(keep) or "none")
+        return model
+
+    def _init_lora_parameters(self):
+        initialized = 0
+        for module in self.student.modules():
+            if not hasattr(module, "reset_lora_parameters"):
+                continue
+            module.reset_lora_parameters(init_lora_weights=True)
+            initialized += 1
+        logger.info("Initialized LoRA adapters for %d wrapped modules", initialized)
+
+    def _log_parameter_stats(self):
+        for name, module in [("student", self.student), ("teacher", self.teacher)]:
+            total = sum(p.numel() for p in module.parameters())
+            trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
+            logger.info(f"OPTIONS -- {name.upper()} -- total params: {total:,}")
+            logger.info(f"OPTIONS -- {name.upper()} -- trainable params: {trainable:,}")
+            logger.info(f"OPTIONS -- {name.upper()} -- frozen params: {total - trainable:,}")
+
+    def _copy_student_to_ema(self):
+        # Both student and teacher have identical structure (with or without LoRA)
+        self.model_ema.load_state_dict(self.student.state_dict())
+
+    def update_gram(self, m=0):
+        if not self.has_gram_teacher:
+            return
+        logger.info("Updating gram teacher with teacher weights.")
+        if self.gram_params_lists is None:
+            gramteacher_param_list = []
+            teacher_param_list = []
+            for k in self.gram_teacher.keys():
+                gt_params = dict(self.gram_teacher[k].named_parameters())
+                t_params_raw = dict(self.model_ema[k].named_parameters())
+                t_params_canonical = {}
+                for t_name, t_p in t_params_raw.items():
+                    if ".lora_A" in t_name or ".lora_B" in t_name:  # skip LoRA matrices
+                        continue
+                    canonical = t_name.replace("_checkpoint_wrapped_module.", "")  # FSDP cleanup only
+                    t_params_canonical[canonical] = t_p
+                for name, gt_p in gt_params.items():
+                    if name not in t_params_canonical:
+                        raise RuntimeError(
+                            f"Gram teacher param '{k}.{name}' not found in EMA teacher "
+                            f"(canonical keys: {list(t_params_canonical.keys())[:5]}...)"
+                        )
+                    if gt_p.shape != t_params_canonical[name].shape:
+                        raise RuntimeError(
+                            f"Shape mismatch for '{k}.{name}': "
+                            f"gram {gt_p.shape} vs teacher {t_params_canonical[name].shape}"
+                        )
+                    gramteacher_param_list.append(gt_p)
+                    teacher_param_list.append(t_params_canonical[name])
+            self.gram_params_lists = (gramteacher_param_list, teacher_param_list)
+        else:
+            gramteacher_param_list, teacher_param_list = self.gram_params_lists
+
+        with torch.no_grad():
+            torch._foreach_mul_(gramteacher_param_list, m)
+            torch._foreach_add_(gramteacher_param_list, teacher_param_list, alpha=1 - m)
