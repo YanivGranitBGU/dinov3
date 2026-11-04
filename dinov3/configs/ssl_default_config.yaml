@@ -42,17 +42,6 @@ ibot:
   head_norm_last_layer: false
   head_nlayers: 3
   head_hidden_dim: 2048
-band:
-  # Auxiliary band-level DINO loss (dinov3/train/band_loss.py): one DINO head per B4 band
-  # (magnitude strip + 3 wavelet-scale ranges), bands defined by ABSOLUTE scale position via
-  # each view's crop geometry, masked when a view covers < min_cover of a band.
-  # Requires crops.band_frac > 0 (BandAwareResizedCrop).
-  enabled: false
-  loss_weight: 0.25  # per band; 4 bands sum to the CLS DINO loss weight
-  head_n_prototypes: 8192
-  bounds: [0.314, 0.695]  # body-fraction edges == B4 patch rows 1-4 / 5-9 / 10-13 at 224px
-  min_cover: 0.5
-  global_only: false  # true: band loss on global<->global pairs only (local crops masked out)
 gram:
   use_loss: false # (bool) if true gram is used, else not
   compute_stats: false # (bool): if true compute auxilliary stats
@@ -107,11 +96,6 @@ train:
   cudagraphs: false
   sharded_eval_checkpoint: false
   cache_dataset: false
-  transform_checks:
-    enabled: false
-    every_iters: 200
-    num_samples: 8
-    output_subdir: transform_checks
 student:
   arch: vit_large
   patch_size: 16

@@ -20,7 +20,6 @@ from dinov3.layers.dino_head import DINOHead
 from dinov3.layers.loralinear import apply_manual_lora
 from dinov3.loss import DINOLoss, GramLoss, KoLeoLoss, KoLeoLossDistributed, iBOTPatchLoss
 from dinov3.models import build_model_from_cfg
-from dinov3.train.band_loss import BandHeads, band_row_weights, masked_dino_loss, pool_bands
 from dinov3.train.cosine_lr_scheduler import linear_warmup_cosine_decay
 from dinov3.train.param_groups import fuse_params_groups, get_params_groups_with_decay_fsdp
 from dinov3.utils import count_parameters
@@ -129,25 +128,6 @@ class SSLMetaArch(nn.Module):
         student_model_dict["ibot_head"] = ibot_head_class()
         teacher_model_dict["ibot_head"] = ibot_head_class()
         self.ibot_patch_loss = iBOTPatchLoss(cfg.ibot.head_n_prototypes)
-
-        # Band heads: one DINO head per B4 band (magnitude strip + 3 scale ranges). See band_loss.py.
-        band_cfg = cfg.get("band", None)
-        self.band_enabled = bool(band_cfg is not None and band_cfg.enabled)
-        if self.band_enabled:
-            assert cfg.crops.band_frac > 0, "band loss needs BandAwareResizedCrop (crops.band_frac > 0) for geometry"
-            logger.info(f"OPTIONS -- BAND -- {OmegaConf.to_container(band_cfg)}")
-            band_head_class = partial(
-                DINOHead,
-                in_dim=embed_dim,
-                out_dim=band_cfg.head_n_prototypes,
-                hidden_dim=cfg.dino.head_hidden_dim,
-                bottleneck_dim=cfg.dino.head_bottleneck_dim,
-                nlayers=cfg.dino.head_nlayers,
-            )
-            # In BOTH dicts: update_ema and get_params_groups iterate student.keys().
-            student_model_dict["band_heads"] = BandHeads(band_head_class)
-            teacher_model_dict["band_heads"] = BandHeads(band_head_class)
-            self.band_loss = DINOLoss(band_cfg.head_n_prototypes)  # used for its Sinkhorn-Knopp + student_temp
 
         # Build student and teacher models
         self.student = nn.ModuleDict(student_model_dict)
@@ -340,10 +320,6 @@ class SSLMetaArch(nn.Module):
         self.student.ibot_head.init_weights()
         self.dino_loss.init_weights()
         self.ibot_patch_loss.init_weights()
-        if self.band_enabled:
-            # Parameters start as NaN (see the comment above); every new head must be initialised.
-            self.student.band_heads.init_weights()
-            self.band_loss.init_weights()
         self._copy_student_to_ema()
         if self.has_gram_teacher:
             if self.gram_ckpt is not None:
@@ -354,7 +330,6 @@ class SSLMetaArch(nn.Module):
                     skip_load_keys=[
                         "dino_head",
                         "ibot_head",
-                        "band_heads",
                         "dino_loss.center",
                         "ibot_patch_loss.center",
                     ],
@@ -463,13 +438,6 @@ class SSLMetaArch(nn.Module):
             masks_weight=masks_weight,
             iteration=iteration,
         )
-
-        if self.band_enabled:
-            band_total, band_dict = self.compute_band_loss(
-                data, teacher_global, student_global, student_local, teacher_temp=teacher_temp
-            )
-            loss_accumulator = loss_accumulator + band_total
-            loss_dict |= band_dict
 
         self.backprop_loss(loss_accumulator)
 
@@ -629,61 +597,6 @@ class SSLMetaArch(nn.Module):
 
         return global_out, local_out
 
-    def compute_band_loss(self, data, teacher_global, student_global, student_local, *, teacher_temp):
-        """Auxiliary DINO loss on the 4 B4 band means, masked by per-view band coverage."""
-        bcfg = self.cfg.band
-        ps = self.cfg.student.patch_size
-        common = {
-            "patch_size": ps,
-            "band_frac": self.cfg.crops.band_frac,
-            "bounds": tuple(bcfg.bounds),
-            "min_cover": bcfg.min_cover,
-        }
-        g_patch = student_global["patch_pre_head"]  # [2, B, P, D]
-        l_patch = student_local["patch_pre_head"]  # [n_local, B, P_l, D]
-        n_g, B = g_patch.shape[:2]
-        n_l = l_patch.shape[0]
-        g_size = self.cfg.crops.global_crops_size
-        l_size = self.cfg.crops.local_crops_size
-        g_geom = data["global_crops_geom"].cuda(non_blocking=True)
-        l_geom = data["local_crops_geom"].cuda(non_blocking=True)
-        g_w, g_valid = band_row_weights(g_geom, n_rows=g_size // ps, crop_size=g_size, **common)
-        l_w, l_valid = band_row_weights(l_geom, n_rows=l_size // ps, crop_size=l_size, **common)
-        if bcfg.global_only:
-            # Local crops cover a band only ~1/3 of the time; masking them (rather than skipping the
-            # forward) leaves the band heads' FSDP call pattern unchanged and only global<->global pairs.
-            l_valid = torch.zeros_like(l_valid)
-
-        s_g = pool_bands(g_patch.flatten(0, 1), g_w)  # [2B, 4, D]
-        s_l = pool_bands(l_patch.flatten(0, 1), l_w)  # [n_l B, 4, D]
-        with torch.no_grad():
-            t_g = pool_bands(teacher_global["patch_pre_head"].flatten(0, 1), g_w)  # [2B, 4, D]
-
-        s_valid = torch.cat([g_valid, l_valid], 0).unflatten(0, (n_g + n_l, B))  # [S, B, 4]
-        t_valid = g_valid.unflatten(0, (n_g, B))  # [T, B, 4]
-        with torch.no_grad():
-            t_logits_all = self.teacher.band_heads([t_g[:, k] for k in range(4)])
-        s_logits_all = self.student.band_heads([torch.cat([s_g[:, k], s_l[:, k]], 0) for k in range(4)])
-        total, out = 0.0, {}
-        for k, name in enumerate(("mag", "b1", "b2", "b3")):
-            with torch.no_grad():
-                t_probs = self.band_loss.sinkhorn_knopp_teacher(t_logits_all[k], teacher_temp=teacher_temp)
-            s_logits = s_logits_all[k]
-            loss_k, n_pairs = masked_dino_loss(
-                s_logits.unflatten(0, (n_g + n_l, B)),
-                t_probs.unflatten(0, (n_g, B)),
-                s_valid[..., k],
-                t_valid[..., k],
-                student_temp=self.band_loss.student_temp,
-                n_diag=n_g,
-            )
-            total = total + bcfg.loss_weight * loss_k
-            out[f"band_{name}_loss"] = loss_k
-            out[f"band_{name}_pairs"] = n_pairs
-        out["band_valid_frac_global"] = g_valid.float().mean()
-        out["band_valid_frac_local"] = l_valid.float().mean()
-        return total, out
-
     def compute_losses(
         self,
         *,
@@ -817,7 +730,7 @@ class SSLMetaArch(nn.Module):
         if not self.has_gram_teacher:
             return
         use_lora = getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora
-        skip_load_prefixes = ["dino_head.", "ibot_head.", "band_heads."]
+        skip_load_prefixes = ["dino_head.", "ibot_head."]
         gram_state = {}
         for k, v in self.model_ema.state_dict().items():
             if any(k.startswith(prefix) for prefix in skip_load_prefixes):

@@ -5,20 +5,16 @@
 
 import argparse
 import copy
-import itertools
 import gc
-import json
 import logging
 import math
 import os
-import subprocess
 import sys
 from functools import partial
 from pathlib import Path
 import time
 import torch
 import torch.distributed
-import torchvision.utils as tv_utils
 from torch.distributed._tensor import DTensor
 import psutil
 import wandb
@@ -54,94 +50,6 @@ torch.backends.cudnn.benchmark = False  # True
 # Constants
 ZERO = 0
 logger = logging.getLogger("dinov3")
-
-
-# Invert dataset normalization so saved debug previews are human-readable images.
-def _denormalize_for_visualization(images, rgb_mean, rgb_std):
-    if images.ndim != 4:
-        return images
-    channels = images.shape[1]
-    if channels != len(rgb_mean) or channels != len(rgb_std):
-        return images.clamp(0.0, 1.0)
-    mean = torch.tensor(rgb_mean, dtype=images.dtype, device=images.device).view(1, channels, 1, 1)
-    std = torch.tensor(rgb_std, dtype=images.dtype, device=images.device).view(1, channels, 1, 1)
-    return (images * std + mean).clamp(0.0, 1.0)
-
-
-# Periodically save a compact preview panel + metadata to verify sample-to-render transformations during training.
-# Runs on main process only and is controlled by `train.transform_checks` config.
-def maybe_save_transform_checks(cfg, data, iteration):
-    checks_cfg = cfg.train.get("transform_checks", None)
-    if not checks_cfg or not checks_cfg.get("enabled", False):
-        return
-    if not distributed.is_main_process():
-        return
-
-    every_iters = int(checks_cfg.get("every_iters", 200))
-    if every_iters <= 0 or iteration % every_iters != 0:
-        return
-
-    global_crops = data.get("collated_global_crops", None)
-    local_crops = data.get("collated_local_crops", None)
-    if global_crops is None or local_crops is None:
-        return
-
-    n_global_crops = 2
-    if global_crops.shape[0] % n_global_crops != 0:
-        return
-    batch_size = global_crops.shape[0] // n_global_crops
-    if batch_size == 0:
-        return
-
-    num_samples = max(1, min(int(checks_cfg.get("num_samples", 8)), batch_size))
-    n_local_crops = cfg.crops.local_crops_number
-    if n_local_crops <= 0 or local_crops.shape[0] < n_local_crops * num_samples:
-        return
-
-    output_subdir = checks_cfg.get("output_subdir", "transform_checks")
-    output_dir = Path(cfg.train.output_dir, output_subdir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    global_unflattened = global_crops.detach().float().cpu().unflatten(0, (n_global_crops, batch_size))
-    local_unflattened = local_crops.detach().float().cpu().unflatten(0, (n_local_crops, batch_size))
-
-    global_view_1 = global_unflattened[0, :num_samples]
-    global_view_2 = global_unflattened[1, :num_samples]
-    local_view_1 = local_unflattened[0, :num_samples]
-
-    target_hw = global_view_1.shape[-2:]
-    if local_view_1.shape[-2:] != target_hw:
-        local_view_1 = torch.nn.functional.interpolate(
-            local_view_1,
-            size=target_hw,
-            mode="bilinear",
-            align_corners=False,
-        )
-
-    rgb_mean = list(cfg.crops.rgb_mean)
-    rgb_std = list(cfg.crops.rgb_std)
-    global_view_1 = _denormalize_for_visualization(global_view_1, rgb_mean=rgb_mean, rgb_std=rgb_std)
-    global_view_2 = _denormalize_for_visualization(global_view_2, rgb_mean=rgb_mean, rgb_std=rgb_std)
-    local_view_1 = _denormalize_for_visualization(local_view_1, rgb_mean=rgb_mean, rgb_std=rgb_std)
-
-    panel = torch.cat([global_view_1, global_view_2, local_view_1], dim=0)
-    image_path = output_dir / f"iter_{iteration:07d}.png"
-    tv_utils.save_image(panel, image_path, nrow=num_samples)
-
-    sample_indices = data.get("sample_indices")
-    sample_targets = data.get("sample_targets")
-    metadata = {
-        "iteration": int(iteration),
-        "num_samples": int(num_samples),
-        "rows": ["global_view_1", "global_view_2", "local_view_1"],
-        "sample_indices": sample_indices[:num_samples].tolist() if sample_indices is not None else None,
-        "sample_targets": sample_targets[:num_samples].tolist() if sample_targets is not None else None,
-    }
-    metadata_path = output_dir / f"iter_{iteration:07d}.json"
-    with open(metadata_path, "w") as f:
-        json.dump(metadata, f, indent=2)
-
-    logger.info("Saved transform checks at iteration %d to %s", iteration, image_path)
 
 
 def get_args_parser(add_help: bool = True):
@@ -397,132 +305,6 @@ def _pss(proc) -> int:
         return 0
 
 
-def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_dir: Path | None = None):
-    """Evaluation entrypoint.
-
-    If `ckpt_dir` is provided we use it directly; otherwise we attempt
-    to extract the numeric id from `iteration` and build the ckpt dir.
-    """
-    # Runs scored by an external watcher/probe set this so no eval jobs are submitted from here.
-    if os.environ.get("DISABLE_LIVE_EVAL", "0") == "1":
-        logger.info("do_evaluation: DISABLE_LIVE_EVAL=1, skipping %s", iteration)
-        return None
-    repo_root = Path(__file__).resolve().parents[2]
-    sbatch_script = repo_root / "dinov3" / "scripts" / "eval_ckpt_1gpu.sbatch"
-
-    # If caller provided a checkpoint directory, use it.
-    if ckpt_dir is not None:
-        ckpt_dir = Path(ckpt_dir)
-        if not ckpt_dir.exists():
-            logger.warning("do_evaluation: provided ckpt_dir does not exist: %s", ckpt_dir)
-            return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
-    else:
-        possible = Path(str(iteration))
-        if possible.exists() and possible.is_dir():
-            ckpt_dir = possible
-        else:
-            logger.warning(
-                "do_evaluation: no ckpt_dir provided and iteration is not a directory: %s; falling back to do_test",
-                iteration,
-            )
-            return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
-
-    if not sbatch_script.exists():
-        logger.warning("do_evaluation: sbatch script not found: %s", sbatch_script)
-        return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
-
-    run_name = getattr(cfg, "wandb_run_name", None) or f"DinoWithLora_{time.strftime('%Y%m%d-%H%M%S')}"
-    wandb_project = getattr(cfg, "wandb_project", "dinov3")
-    wandb_group = getattr(cfg, "wandb_group", "30EPOCHS_exp")
-    ckpt_name = ckpt_dir.name
-    export_vars = [
-        f"WANDB_PROJECT={wandb_project}",
-        f"WANDB_GROUP={wandb_group}",
-        # Single companion W&B run shared by all checkpoints of this training
-        # run; each eval appends one point at x=EVAL_ITERATION.
-        f"WANDB_NAME={run_name}_eval",
-        f"EVAL_ITERATION={ckpt_name}",
-        f"RESULT_FILENAME=eval_ucr_clsa_results_{ckpt_name}.json",
-        "DATASET=all",
-        "LINEAR_FINETUNE=true",
-        "USE_DATA_PARALLEL=false",
-        "DEVICE=cuda:0",
-        # Eval must build the SAME backbone that was trained. Hardcoding vitl16
-        # here silently mismatched any non-large run.
-        f"ARCH={_EVAL_ARCH_BY_STUDENT_ARCH.get(cfg.student.arch, 'dinov3_vitl16')}",
-        # Every head named here is fit on the frozen features AND gets its own
-        # W&B curve (eval/mean_acc1_<head>). Colon-separated because this list is
-        # joined with commas into --export, which would truncate the value.
-        # Default dropped logreg_metadata on 2026-09-17: with magnitude_band the two
-        # scalars are already in the features, so the extra head measures nothing
-        # (its contribution went negative) while costing probe time. Set
-        # EVAL_CLASSIFIERS=ours:logreg:logreg_metadata to bring it back.
-        "EVAL_CLASSIFIERS=" + os.environ.get("EVAL_CLASSIFIERS", "ours:logreg"),
-        # Default: every checkpoint is kept, so any epoch can be re-evaluated later
-        # without retraining. Set DELETE_CHECKPOINT_AFTER_EVAL=true in the launch
-        # environment to have the eval job delete each checkpoint once it is done
-        # (note this also removes the only state a preempted run could resume from).
-        # This must read the environment rather than hardcode "false": the value is
-        # passed as --export=ALL,VAR=..., and an explicit assignment there overrides
-        # the inherited one, so a hardcoded false silently ignored the user's setting.
-        "DELETE_CHECKPOINT_AFTER_EVAL=" + os.environ.get("DELETE_CHECKPOINT_AFTER_EVAL", "false"),
-    ]
-
-    try:
-        logger.info("Submitting eval sbatch for checkpoint dir: %s", ckpt_dir)
-        submit_cmd = [
-            "sbatch",
-            "--parsable",
-            # singleton + per-training-run job name: eval jobs of one training
-            # run execute one at a time, so they never write the shared
-            # companion W&B run concurrently.
-            f"--job-name=eval_{run_name}",
-            "--dependency=singleton",
-            "--export=ALL," + ",".join(export_vars),
-        ]
-        # The sbatch header asks for an rtx3090. The account's QOS caps each GPU
-        # type separately, so when 3090s are saturated the evals queue behind
-        # MaxGRESPerAccount while other types sit idle. These let a run route its
-        # evals elsewhere, e.g. EVAL_PARTITION=rtx4090 EVAL_GRES=rtx_4090:1.
-        eval_partition = os.environ.get("EVAL_PARTITION")
-        eval_gres = os.environ.get("EVAL_GRES")
-        if eval_partition:
-            submit_cmd.append(f"--partition={eval_partition}")
-        if eval_gres:
-            submit_cmd.append(f"--gpus={eval_gres}")
-        # The azencot QOS caps GPUs per account and jobs per association, so evals
-        # queue (MaxGRESPerAccount / AssocMaxJobsLimit) while hardware sits idle.
-        # EVAL_QOS=normal routes them to the uncapped QOS instead.
-        eval_qos = os.environ.get("EVAL_QOS")
-        if eval_qos:
-            submit_cmd.append(f"--qos={eval_qos}")
-        # The sbatch header's --time is sized for the full 130-dataset sweep (~45
-        # min). A targeted run (DATASET=a,b,c) finishes in minutes, and an
-        # over-declared limit is not free: SLURM backfills a job into a gap only if
-        # its DECLARED limit fits, so 4h keeps a 5-minute eval out of windows it
-        # would otherwise slot straight into. EVAL_TIME right-sizes it per run.
-        eval_time = os.environ.get("EVAL_TIME")
-        if eval_time:
-            submit_cmd.append(f"--time={eval_time}")
-        submit_cmd += [
-            str(sbatch_script),
-            str(ckpt_dir),
-        ]
-        result = subprocess.run(submit_cmd, check=True, capture_output=True, text=True)
-        job_id = result.stdout.strip().splitlines()[-1].strip()
-        logger.info("Submitted eval job %s for %s", job_id, ckpt_dir)
-        return job_id
-    except Exception as e:
-        # A rejected sbatch (queue limits, transient SLURM errors) must not kill
-        # training. The in-process do_test fallback is NOT safe here: submission
-        # runs on every rank, so a failure sends all ranks into do_test's
-        # torch.distributed.barrier() in a diverged state and the run hangs
-        # (this destroyed a run at epoch 1 on 2026-08-31). The checkpoint is on
-        # disk, so just log and keep training; evaluate it later.
-        logger.error("do_evaluation: sbatch submission failed, skipping eval for %s: %s", ckpt_dir, e)
-        return None
-
-
 def build_data_loader_from_cfg(
     cfg,
     model,
@@ -697,26 +479,6 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[], op_dispatchers=None
         overwrite=True,
         process_group=process_subgroup,
     )
-    # Must precede the first do_evaluation call: that call names the companion W&B
-    # eval run, and without a persisted name it mints its own timestamp, so the
-    # iteration-0 eval lands in a different run from every later checkpoint.
-    _resolve_wandb_run_name(cfg)
-
-    # Evaluate the initial checkpoint to get the pretrained baseline at x=0 in W&B.
-    # At iteration 0 lora_B is zero-initialized, so the LoRA-merged eval model is
-    # bit-exact the pretrained backbone (no adapter contribution yet).
-    if distributed.is_subgroup_main_process():
-        try:
-            do_evaluation(
-                cfg,
-                model,
-                "checkpoint_0",
-                process_group=process_subgroup,
-                ckpt_dir=ckpt_dir / "0",
-            )
-        except Exception:
-            logger.exception("Evaluation of initial checkpoint failed")
-
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
     start_iter = 0
@@ -810,7 +572,6 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[], op_dispatchers=None
         ):
             it = iteration
             data["global_batch_size"] = global_batch_size
-            # maybe_save_transform_checks(cfg=cfg, data=data, iteration=it)
             if iteration > max_iter:
                 return
 
@@ -844,25 +605,6 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[], op_dispatchers=None
                 except Exception as e:
                     if distributed.is_main_process():
                         logger.warning(f"[iter {it}] Failed to clear sharding propagator cache: {e}")
-
-            # tracemalloc is OFF by default: it keeps a trace record for every live
-            # allocation (~1.9M objects here), so leaving it on for a whole run costs
-            # several GB of rank-0 RSS and grows -- it was itself a large part of the
-            # OOM that killed jobs 20834666/20834698 at epoch 2 under a 48G limit.
-            # It exists to debug the FSDP2 / DTensor-cache leaks, both now patched
-            # above. Re-enable deliberately with TRACEMALLOC=1 when hunting a leak.
-            if os.environ.get("TRACEMALLOC") == "1" and it % 100 == 0 and distributed.is_main_process():
-                import tracemalloc
-
-                # one-time start
-                if it == 0:
-                    tracemalloc.start()
-                else:
-                    snapshot = tracemalloc.take_snapshot()
-                    top = snapshot.statistics("lineno")[:5]
-                    for stat in top:
-                        logger.info(f"[MALLOC iter {it}] {stat}")
-            # --- END DIAGNOSTIC ---
 
             # DEBUG: check for leaked tensors
             # Detach to free computation graph
@@ -985,7 +727,7 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[], op_dispatchers=None
                 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
                 # and iteration != max_iter - 1
             ):
-                do_evaluation(cfg, model, f"training_{iteration}", process_group=process_subgroup)
+                do_test(cfg, model, f"training_{iteration}", process_group=process_subgroup)
                 torch.cuda.synchronize()
 
             # Checkpointing
@@ -999,36 +741,6 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[], op_dispatchers=None
                     overwrite=True,
                     process_group=process_subgroup,
                 )
-                # Run evaluation after saving checkpoint (only on subgroup main process).
-                # EVAL_EVERY_EPOCHS>1 evaluates only every Nth checkpoint (plus the last).
-                # The eval jobs carry --dependency=singleton, so they run strictly one at a
-                # time to keep one writer on the shared companion W&B run; each sweep takes
-                # ~45 min while an epoch takes ~13, so evaluating every epoch puts the curve
-                # ~15h behind a 30-epoch run. N=3 keeps the live curve roughly in step and
-                # the skipped checkpoints are re-evaluated in parallel afterwards with
-                # dinov3/scripts/backfill_evals.sh (JSON only, W&B written in one pass).
-                _epoch_idx = (iteration + 1) // cfg.checkpointing.period
-                _every = max(1, int(os.environ.get("EVAL_EVERY_EPOCHS", "1")))
-                _is_last = (iteration + 1) >= max_iter
-                _do_eval = _is_last or (_epoch_idx % _every == 0)
-                if distributed.is_subgroup_main_process() and not _do_eval:
-                    logger.info(
-                        "Skipping live eval for checkpoint %s (EVAL_EVERY_EPOCHS=%d); backfill it later",
-                        iteration,
-                        _every,
-                    )
-                if distributed.is_subgroup_main_process() and _do_eval:
-                    try:
-                        do_evaluation(
-                            cfg,
-                            model,
-                            f"checkpoint_{iteration}",
-                            process_group=process_subgroup,
-                            ckpt_dir=(ckpt_dir / str(iteration)),
-                        )
-                        torch.cuda.synchronize()
-                    except Exception:
-                        logger.exception("Evaluation after checkpoint failed")
                 if distributed.is_subgroup_main_process():
                     keep_last_n_checkpoints(ckpt_dir, cfg.checkpointing.max_to_keep)
                     if "keep_every" in cfg.checkpointing and (iteration + 1) % cfg.checkpointing.keep_every == 0:
@@ -1181,7 +893,7 @@ def main(argv=None):
             .get("iteration", -1)
             + 1
         )
-        return do_evaluation(cfg, model, f"manual_{iteration}")
+        return do_test(cfg, model, f"manual_{iteration}")
     do_train(cfg, model, resume=not args.no_resume, fsdp_param_groups=[], op_dispatchers=_op_dispatchers)
 
 
