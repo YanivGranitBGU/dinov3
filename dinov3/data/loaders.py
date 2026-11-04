@@ -10,8 +10,16 @@ from typing import Any, Callable, List, Optional, TypeVar
 import torch
 from torch.utils.data import Sampler
 
-from .datasets import ADE20K, CocoCaptions, ImageNet, ImageNet22k, NYU
-from .samplers import EpochSampler, InfiniteSampler, ShardedInfiniteSampler
+from dinov3.data.datasets.multivariate.ucr_delay_embedding import UCRDelayEmbedding
+
+from .datasets import ADE20K, NYU, CocoCaptions, ImageNet, ImageNet22k
+from .samplers import (
+    BalancedDistributedSampler,
+    BalancedEpochSampler,
+    EpochSampler,
+    InfiniteSampler,
+    ShardedInfiniteSampler,
+)
 
 logger = logging.getLogger("dinov3")
 
@@ -22,6 +30,8 @@ class SamplerType(Enum):
     INFINITE = 2
     SHARDED_INFINITE = 3
     SHARDED_INFINITE_NEW = 4
+    BALANCED_EPOCH = 5
+    BALANCED_DISTRIBUTED = 6
 
 
 def _make_bool_str(b: bool) -> str:
@@ -51,7 +61,46 @@ def _parse_dataset_str(dataset_str: str):
 
     for token in tokens[1:]:
         key, value = token.split("=")
-        assert key in ("root", "extra", "split")
+        assert key in (
+            "root",
+            "extra",
+            "split",
+            "base_height",
+            "base_width",
+            "embed_ratio",
+            "embed_lmin",
+            "embed_lmax",
+            "image_mode",
+            "morlet_w0",
+            "morlet_channels",
+            "scale_mode",
+            "magnitude_band",
+            "magnitude_band_patches",
+            "scale_spacing",
+            "scale_hybrid_alpha",
+            "magnitude_power",
+            "phase_power",
+            "magnitude_power_lo",
+            "magnitude_power_hi",
+            "soft_norm_alpha",
+            "soft_norm_ref",
+            "window_prob",
+            "window_frac_min",
+            "window_frac_max",
+            "spectrum_rows",
+            "waveform_rows",
+            "wrap_prob",
+            "wrap_samples",
+            "wrap_max_rows",
+            "window_view_prob",
+            "window_view_len",
+            "line_view_prob",
+            "line_interp",
+            "window_interp",
+            "plain_line_crops",
+            "window_ds",
+            "amp_jitter",
+        )
         kwargs[key] = value
 
     if name == "ImageNet":
@@ -72,6 +121,56 @@ def _parse_dataset_str(dataset_str: str):
         class_ = NYU
         if "split" in kwargs:
             kwargs["split"] = NYU.Split[kwargs["split"]]
+    elif name == "UCRDelayEmbedding":
+        class_ = UCRDelayEmbedding
+        if "split" in kwargs:
+            kwargs["split"] = UCRDelayEmbedding.Split[kwargs["split"]]
+        if "base_height" in kwargs:
+            kwargs["base_height"] = int(kwargs["base_height"])
+        if "base_width" in kwargs:
+            kwargs["base_width"] = int(kwargs["base_width"])
+        if "embed_ratio" in kwargs:
+            kwargs["embed_ratio"] = float(kwargs["embed_ratio"])
+        if "embed_lmin" in kwargs:
+            kwargs["embed_lmin"] = int(kwargs["embed_lmin"])
+        if "embed_lmax" in kwargs:
+            kwargs["embed_lmax"] = int(kwargs["embed_lmax"])
+        if "morlet_w0" in kwargs:
+            kwargs["morlet_w0"] = float(kwargs["morlet_w0"])
+        if "magnitude_band" in kwargs:
+            kwargs["magnitude_band"] = int(kwargs["magnitude_band"])
+        if "spectrum_rows" in kwargs:
+            kwargs["spectrum_rows"] = int(kwargs["spectrum_rows"])
+        if "waveform_rows" in kwargs:
+            kwargs["waveform_rows"] = int(kwargs["waveform_rows"])
+        if "wrap_prob" in kwargs:
+            kwargs["wrap_prob"] = float(kwargs["wrap_prob"])
+        if "plain_line_crops" in kwargs:
+            kwargs["plain_line_crops"] = str(kwargs["plain_line_crops"]).lower() in ("1", "true", "yes")
+        if "window_ds" in kwargs:
+            kwargs["window_ds"] = str(kwargs["window_ds"]).lower() in ("1", "true", "yes")
+        for _k in ("window_view_prob", "line_view_prob", "amp_jitter"):
+            if _k in kwargs:
+                kwargs[_k] = float(kwargs[_k])
+        for _k in ("wrap_samples", "wrap_max_rows", "window_view_len"):
+            if _k in kwargs:
+                kwargs[_k] = int(kwargs[_k])
+        if "magnitude_band_patches" in kwargs:
+            kwargs["magnitude_band_patches"] = int(kwargs["magnitude_band_patches"])
+        for _k in (
+            "soft_norm_alpha",
+            "soft_norm_ref",
+            "scale_hybrid_alpha",
+            "magnitude_power",
+            "phase_power",
+            "magnitude_power_lo",
+            "magnitude_power_hi",
+            "window_prob",
+            "window_frac_min",
+            "window_frac_max",
+        ):
+            if _k in kwargs:
+                kwargs[_k] = float(kwargs[_k])
     else:
         raise ValueError(f'Unsupported dataset "{name}"')
 
@@ -123,6 +222,8 @@ def _make_sampler(
     seed: int = 0,
     size: int = -1,
     advance: int = 0,
+    balance_power: float = 0.5,
+    replacement: bool = True,
 ) -> Optional[Sampler]:
     sample_count = len(dataset)
 
@@ -172,6 +273,26 @@ def _make_sampler(
             seed=seed,
             drop_last=False,
         )
+    elif type == SamplerType.BALANCED_EPOCH:
+        logger.info("sampler: balanced epoch")
+        if advance > 0:
+            # `start` must stay rank-based for correct per-GPU sharding; mid-epoch
+            # resume is not supported, so the interrupted epoch restarts instead.
+            logger.warning("BalancedEpochSampler does not support advance > 0; restarting the epoch")
+        # size is interpreted as epoch size when > 0, else full dataset
+        return BalancedEpochSampler(dataset=dataset, size=size, shuffle=shuffle, seed=seed, start=None, step=None)
+    elif type == SamplerType.BALANCED_DISTRIBUTED:
+        logger.info("sampler: balanced distributed")
+        if size > 0:
+            raise ValueError("sampler size > 0 is invalid")
+        return BalancedDistributedSampler(
+            dataset=dataset,
+            shuffle=shuffle,
+            seed=seed,
+            advance=advance,
+            power=balance_power,
+            replacement=replacement,
+        )
 
     logger.info("sampler: none")
     return None
@@ -190,6 +311,8 @@ def make_data_loader(
     sampler_type: Optional[SamplerType] = SamplerType.INFINITE,
     sampler_size: int = -1,
     sampler_advance: int = 0,
+    sampler_balance_power: float = 0.5,
+    sampler_replacement: bool = True,
     drop_last: bool = True,
     persistent_workers: bool = False,
     collate_fn: Optional[Callable[[List[T]], Any]] = None,
@@ -204,7 +327,8 @@ def make_data_loader(
         num_workers: The number of workers to use.
         shuffle: Whether to shuffle samples.
         seed: The random seed to use.
-        sampler_type: Which sampler to use: EPOCH, INFINITE, SHARDED_INFINITE, SHARDED_INFINITE_NEW, DISTRIBUTED or None.
+        sampler_type: Which sampler to use: EPOCH, INFINITE, SHARDED_INFINITE, SHARDED_INFINITE_NEW,
+            BALANCED_DISTRIBUTED, DISTRIBUTED or None.
         sampler_size: The number of images per epoch (when applicable) or -1 for the entire dataset.
         sampler_advance: How many samples to skip (when applicable).
         drop_last: Whether the last non-full batch of data should be dropped.
@@ -220,6 +344,8 @@ def make_data_loader(
         seed=seed,
         size=sampler_size,
         advance=sampler_advance,
+        balance_power=sampler_balance_power,
+        replacement=sampler_replacement,
     )
 
     logger.info("using PyTorch data loader")
