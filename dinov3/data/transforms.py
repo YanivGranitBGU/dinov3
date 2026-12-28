@@ -7,7 +7,7 @@ import logging
 from typing import Sequence
 
 import torch
-from torchvision.transforms import v2
+import torchvision.transforms as v2
 
 logger = logging.getLogger("dinov3")
 
@@ -22,10 +22,16 @@ class GaussianBlur(v2.RandomApply):
     """
 
     def __init__(self, *, p: float = 0.5, radius_min: float = 0.1, radius_max: float = 2.0):
-        # NOTE: torchvision is applying 1 - probability to return the original image
-        keep_p = 1 - p
+        # DIVERGES FROM UPSTREAM DINOv3, which passed `1 - p` here on the belief that
+        # torchvision's RandomApply probability is "chance of returning the original".
+        # It is not: RandomApply(p) applies the wrapped transform WITH probability p
+        # (measured, both torchvision.transforms and .v2: RandomApply(p=0.9) fires ~90%).
+        # The inversion silently reversed the DINO recipe -- GaussianBlur(p=1.0) never
+        # blurred and GaussianBlur(p=0.1) blurred 91% of the time -- so global crop 2,
+        # which is half of every teacher target, was heavily blurred all run. On Morlet
+        # scalograms that smears the fine striations carrying the oscillation content.
         transform = v2.GaussianBlur(kernel_size=9, sigma=(radius_min, radius_max))
-        super().__init__(transforms=[transform], p=keep_p)
+        super().__init__(transforms=[transform], p=p)
 
 
 # Use timm's names
@@ -49,7 +55,7 @@ def make_base_transform(
 ) -> v2.Normalize:
     return v2.Compose(
         [
-            v2.ToDtype(torch.float32, scale=True),
+            v2.ToTensor(),
             make_normalize_transform(mean=mean, std=std),
         ]
     )
@@ -65,7 +71,7 @@ def make_classification_train_transform(
     mean: Sequence[float] = IMAGENET_DEFAULT_MEAN,
     std: Sequence[float] = IMAGENET_DEFAULT_STD,
 ):
-    transforms_list = [v2.ToImage(), v2.RandomResizedCrop(crop_size, interpolation=interpolation)]
+    transforms_list = [v2.ToTensor(), v2.RandomResizedCrop(crop_size, interpolation=interpolation)]
     if hflip_prob > 0.0:
         transforms_list.append(v2.RandomHorizontalFlip(hflip_prob))
     transforms_list.append(make_base_transform(mean, std))
@@ -107,7 +113,7 @@ def make_eval_transform(
     mean: Sequence[float] = IMAGENET_DEFAULT_MEAN,
     std: Sequence[float] = IMAGENET_DEFAULT_STD,
 ) -> v2.Compose:
-    transforms_list = [v2.ToImage()]
+    transforms_list = [v2.ToTensor()]
     resize_transform = make_resize_transform(
         resize_size=resize_size,
         resize_square=resize_square,

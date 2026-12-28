@@ -131,6 +131,13 @@ class BalancedDistributedSampler(Sampler):
     replacement, so the balance is probabilistic rather than exact on any given
     pass through the stream. The dataset must expose ``_index_map`` entries of
     the form ``(dataset_idx, sample_idx, channel_idx)``.
+
+    ``power`` (a.k.a. temperature) controls how each underlying dataset's share
+    scales with its size: share ∝ count**power. power=1.0 reproduces the
+    natural (unbalanced) distribution, power=0.0 gives every dataset an equal
+    share, and the default power=0.5 (square-root scaling) is the middle
+    ground: large datasets still lead, small ones stay visible without heavy
+    repetition.
     """
 
     def __init__(
@@ -142,6 +149,8 @@ class BalancedDistributedSampler(Sampler):
         start: Optional[int] = None,
         step: Optional[int] = None,
         advance: int = 0,
+        power: float = 0.5,
+        replacement: bool = True,
     ):
         if not hasattr(dataset, "_index_map"):
             raise ValueError("BalancedDistributedSampler requires dataset._index_map")
@@ -152,27 +161,58 @@ class BalancedDistributedSampler(Sampler):
         self._start = get_rank() if start is None else start
         self._step = get_world_size() if step is None else step
         self._advance = advance
+        self._epoch = 0
+        self._replacement = bool(replacement)
 
         dataset_indices = [triplet[0] for triplet in dataset._index_map]
         if not dataset_indices:
             raise ValueError("BalancedDistributedSampler requires a non-empty dataset._index_map")
 
         counts = Counter(dataset_indices)
-        self._weights = torch.tensor([1.0 / counts[dataset_idx] for dataset_idx in dataset_indices], dtype=torch.double)
+        # Per-item weight count**(power-1) makes each dataset's total share ∝ count**power.
+        self._weights = torch.tensor(
+            [counts[dataset_idx] ** (power - 1.0) for dataset_idx in dataset_indices], dtype=torch.double
+        )
+
+        if get_rank() == 0:
+            names = getattr(dataset, "_datasets", None)
+            shares = {ds: counts[ds] ** power for ds in sorted(counts)}
+            total = sum(shares.values())
+            summary = {(names[ds] if names else ds): f"{100.0 * share / total:.1f}%" for ds, share in shares.items()}
+            logger.info(f"[BalancedDistributedSampler] power={power} expected shares: {summary}")
+
+    def set_epoch(self, epoch: int):
+        self._epoch = int(epoch)
 
     def __iter__(self):
-        generator = torch.Generator().manual_seed(self._seed)
+        # Reseed per epoch: the training loop re-creates the iterator each
+        # epoch, so without this every epoch would draw the same sequence.
+        generator = torch.Generator().manual_seed(self._seed + self._epoch)
+
+        uniform = bool(torch.allclose(self._weights, self._weights[0].expand_as(self._weights)))
+
+        def draw_pass():
+            """One block of `_sample_count` indices.
+
+            replacement=True (default): an i.i.d. draw, so a block repeats some
+            series and omits others -- over k draws the expected unique coverage
+            is N(1 - exp(-k/N)).
+            replacement=False: a permutation of the whole corpus instead, so a
+            block visits every series exactly once before any repeats. Consecutive
+            blocks are independent permutations, i.e. the corpus is re-shuffled
+            and swept again. With a single underlying dataset the weights are
+            uniform and randperm is both equivalent and much faster than
+            multinomial on ~2M categories.
+            """
+            if self._replacement:
+                return torch.multinomial(self._weights, self._sample_count, replacement=True, generator=generator)
+            if uniform:
+                return torch.randperm(self._sample_count, generator=generator)
+            return torch.multinomial(self._weights, self._sample_count, replacement=False, generator=generator)
 
         def iterator():
             while True:
-                # Sample with replacement so every underlying dataset contributes
-                # in expectation according to the inverse-frequency weights above.
-                sampled_indices = torch.multinomial(
-                    self._weights,
-                    self._sample_count,
-                    replacement=True,
-                    generator=generator,
-                ).tolist()
+                sampled_indices = draw_pass().tolist()
                 yield from itertools.islice(sampled_indices, self._start, None, self._step)
 
         yield from itertools.islice(iterator(), self._advance, None)

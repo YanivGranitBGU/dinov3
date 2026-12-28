@@ -362,12 +362,51 @@ def do_test(cfg, model, iteration, process_group, do_low_freq=False):
         logger.info("Saved eval checkpoint: %s", ckpt_path)
 
 
-def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_dir: Path | None = None, keep_checkpoint=False):
+def _resolve_wandb_run_name(cfg) -> str:
+    """Compute and persist `cfg.wandb_run_name`, returning it. Idempotent.
+
+    The name carries the image representation (delay embedding vs Morlet wavelet),
+    read off the dataset spec, so a run is annotated with what it trained on.
+    """
+    existing = getattr(cfg, "wandb_run_name", None)
+    if existing:
+        return existing
+    image_mode = "delay"  # the dataset default when unspecified
+    for token in str(getattr(cfg.train, "dataset_path", "")).split(":"):
+        if token.startswith("image_mode="):
+            image_mode = token.split("=", 1)[1] or "delay"
+    run_name = f"DinoWithLora_{image_mode}_{time.strftime('%Y%m%d-%H%M%S')}"
+    with open_dict(cfg):
+        cfg.wandb_run_name = run_name
+        cfg.wandb_image_mode = image_mode
+    return run_name
+
+
+# cfg.student.arch -> the hub factory name eval_ucr_clsa.py's --arch expects.
+_EVAL_ARCH_BY_STUDENT_ARCH = {
+    "vit_small": "dinov3_vits16",
+    "vit_base": "dinov3_vitb16",
+    "vit_large": "dinov3_vitl16",
+}
+
+
+def _pss(proc) -> int:
+    try:
+        return proc.memory_full_info().pss
+    except (psutil.Error, AttributeError):
+        return 0
+
+
+def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_dir: Path | None = None):
     """Evaluation entrypoint.
 
     If `ckpt_dir` is provided we use it directly; otherwise we attempt
     to extract the numeric id from `iteration` and build the ckpt dir.
     """
+    # Runs scored by an external watcher/probe set this so no eval jobs are submitted from here.
+    if os.environ.get("DISABLE_LIVE_EVAL", "0") == "1":
+        logger.info("do_evaluation: DISABLE_LIVE_EVAL=1, skipping %s", iteration)
+        return None
     repo_root = Path(__file__).resolve().parents[2]
     sbatch_script = repo_root / "dinov3" / "scripts" / "eval_ckpt_1gpu.sbatch"
 
@@ -408,8 +447,25 @@ def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_
         "LINEAR_FINETUNE=true",
         "USE_DATA_PARALLEL=false",
         "DEVICE=cuda:0",
-        "ARCH=dinov3_vitl16",
-        f"DELETE_CHECKPOINT_AFTER_EVAL={'false' if keep_checkpoint else 'true'}",
+        # Eval must build the SAME backbone that was trained. Hardcoding vitl16
+        # here silently mismatched any non-large run.
+        f"ARCH={_EVAL_ARCH_BY_STUDENT_ARCH.get(cfg.student.arch, 'dinov3_vitl16')}",
+        # Every head named here is fit on the frozen features AND gets its own
+        # W&B curve (eval/mean_acc1_<head>). Colon-separated because this list is
+        # joined with commas into --export, which would truncate the value.
+        # Default dropped logreg_metadata on 2026-09-17: with magnitude_band the two
+        # scalars are already in the features, so the extra head measures nothing
+        # (its contribution went negative) while costing probe time. Set
+        # EVAL_CLASSIFIERS=ours:logreg:logreg_metadata to bring it back.
+        "EVAL_CLASSIFIERS=" + os.environ.get("EVAL_CLASSIFIERS", "ours:logreg"),
+        # Default: every checkpoint is kept, so any epoch can be re-evaluated later
+        # without retraining. Set DELETE_CHECKPOINT_AFTER_EVAL=true in the launch
+        # environment to have the eval job delete each checkpoint once it is done
+        # (note this also removes the only state a preempted run could resume from).
+        # This must read the environment rather than hardcode "false": the value is
+        # passed as --export=ALL,VAR=..., and an explicit assignment there overrides
+        # the inherited one, so a hardcoded false silently ignored the user's setting.
+        "DELETE_CHECKPOINT_AFTER_EVAL=" + os.environ.get("DELETE_CHECKPOINT_AFTER_EVAL", "false"),
     ]
 
     try:
@@ -423,6 +479,32 @@ def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_
             f"--job-name=eval_{run_name}",
             "--dependency=singleton",
             "--export=ALL," + ",".join(export_vars),
+        ]
+        # The sbatch header asks for an rtx3090. The account's QOS caps each GPU
+        # type separately, so when 3090s are saturated the evals queue behind
+        # MaxGRESPerAccount while other types sit idle. These let a run route its
+        # evals elsewhere, e.g. EVAL_PARTITION=rtx4090 EVAL_GRES=rtx_4090:1.
+        eval_partition = os.environ.get("EVAL_PARTITION")
+        eval_gres = os.environ.get("EVAL_GRES")
+        if eval_partition:
+            submit_cmd.append(f"--partition={eval_partition}")
+        if eval_gres:
+            submit_cmd.append(f"--gpus={eval_gres}")
+        # The azencot QOS caps GPUs per account and jobs per association, so evals
+        # queue (MaxGRESPerAccount / AssocMaxJobsLimit) while hardware sits idle.
+        # EVAL_QOS=normal routes them to the uncapped QOS instead.
+        eval_qos = os.environ.get("EVAL_QOS")
+        if eval_qos:
+            submit_cmd.append(f"--qos={eval_qos}")
+        # The sbatch header's --time is sized for the full 130-dataset sweep (~45
+        # min). A targeted run (DATASET=a,b,c) finishes in minutes, and an
+        # over-declared limit is not free: SLURM backfills a job into a gap only if
+        # its DECLARED limit fits, so 4h keeps a 5-minute eval out of windows it
+        # would otherwise slot straight into. EVAL_TIME right-sizes it per run.
+        eval_time = os.environ.get("EVAL_TIME")
+        if eval_time:
+            submit_cmd.append(f"--time={eval_time}")
+        submit_cmd += [
             str(sbatch_script),
             str(ckpt_dir),
         ]
@@ -431,8 +513,14 @@ def do_evaluation(cfg, model, iteration, process_group, do_low_freq=False, ckpt_
         logger.info("Submitted eval job %s for %s", job_id, ckpt_dir)
         return job_id
     except Exception as e:
-        logger.exception("do_evaluation: sbatch submission failed: %s", e)
-        return do_test(cfg, model, iteration, process_group, do_low_freq=do_low_freq)
+        # A rejected sbatch (queue limits, transient SLURM errors) must not kill
+        # training. The in-process do_test fallback is NOT safe here: submission
+        # runs on every rank, so a failure sends all ranks into do_test's
+        # torch.distributed.barrier() in a diverged state and the run hangs
+        # (this destroyed a run at epoch 1 on 2026-08-31). The checkpoint is on
+        # disk, so just log and keep training; evaluate it later.
+        logger.error("do_evaluation: sbatch submission failed, skipping eval for %s: %s", ckpt_dir, e)
+        return None
 
 
 def build_data_loader_from_cfg(
@@ -481,11 +569,18 @@ def build_data_loader_from_cfg(
         transform=model.build_data_augmentation_dino(cfg),
         target_transform=lambda _: (),
     )
+    if getattr(dataset, "_plain_line_crops", False):
+        # window/line-plot images have no band: give them plain crops (band_frac=0); wavelet images keep cfg's
+        plain_cfg = copy.deepcopy(cfg)
+        plain_cfg.crops.band_frac = 0.0
+        dataset.line_view_transform = model.build_data_augmentation_dino(plain_cfg)
 
     if isinstance(dataset, torch.utils.data.IterableDataset):
         sampler_type = SamplerType.INFINITE
     elif hasattr(dataset, "_index_map"):
-        sampler_type = SamplerType.BALANCED_EPOCH
+        # Temperature-weighted sampling across the underlying UCR datasets:
+        # share ∝ count**power (1.0 = natural distribution, 0.0 = equal shares).
+        sampler_type = SamplerType.BALANCED_DISTRIBUTED
     else:
         sampler_type = SamplerType.SHARDED_INFINITE if cfg.train.cache_dataset else SamplerType.INFINITE
 
@@ -497,6 +592,8 @@ def build_data_loader_from_cfg(
         seed=cfg.train.seed + start_iter + 1,
         sampler_type=sampler_type,
         sampler_advance=start_iter * dataloader_batch_size_per_gpu,
+        sampler_balance_power=cfg.train.get("sampler_balance_power", 0.5),
+        sampler_replacement=cfg.train.get("sampler_replacement", True),
         drop_last=True,
         collate_fn=collate_fn,
     )
@@ -551,7 +648,7 @@ def build_multi_resolution_data_loader_from_cfg(
     return data_loader
 
 
-def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None):
+def do_train(cfg, model, resume=False, fsdp_param_groups=[], op_dispatchers=None):
     process_subgroup = distributed.get_process_subgroup()
     ckpt_dir = Path(cfg.train.output_dir, "ckpt").expanduser()
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -567,7 +664,7 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
         last_layer_lr_schedule,
     ) = build_schedulers(cfg)
 
-    # Multidistillation - mutltiple students in one model, but only save the teacher weights since the students can be re-initialized from the teacher at any time 
+    # Multidistillation - mutltiple students in one model, but only save the teacher weights since the students can be re-initialized from the teacher at any time
     if cfg.multidistillation.enabled:
         register_dont_save_hooks(
             model,
@@ -600,16 +697,45 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
         overwrite=True,
         process_group=process_subgroup,
     )
+    # Must precede the first do_evaluation call: that call names the companion W&B
+    # eval run, and without a persisted name it mints its own timestamp, so the
+    # iteration-0 eval lands in a different run from every later checkpoint.
+    _resolve_wandb_run_name(cfg)
 
+    # Evaluate the initial checkpoint to get the pretrained baseline at x=0 in W&B.
+    # At iteration 0 lora_B is zero-initialized, so the LoRA-merged eval model is
+    # bit-exact the pretrained backbone (no adapter contribution yet).
+    if distributed.is_subgroup_main_process():
+        try:
+            do_evaluation(
+                cfg,
+                model,
+                "checkpoint_0",
+                process_group=process_subgroup,
+                ckpt_dir=ckpt_dir / "0",
+            )
+        except Exception:
+            logger.exception("Evaluation of initial checkpoint failed")
 
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
     start_iter = 0
+    # Resume from the newest periodic checkpoint (a requeued or crashed-and-resubmitted run continues instead of
+    # restarting at 0). The iteration-0 snapshot saved above never counts.
+    last_ckpt = find_latest_checkpoint(ckpt_dir) if resume else None
+    if last_ckpt is not None and int(last_ckpt.name) > 0:
+        logger.info("Resuming from checkpoint %s", last_ckpt)
+        start_iter = (
+            load_checkpoint(
+                last_ckpt, model=model, optimizer=optimizer, strict_loading=False, process_group=process_subgroup
+            )
+            + 1
+        )
     if cfg.multidistillation.enabled:
         global_batch_size = cfg.multidistillation.global_batch_size
     else:
         global_batch_size = cfg.train.batch_size_per_gpu * distributed.get_world_size()
-    
+
     # Build data loader
     data_loader = build_multi_resolution_data_loader_from_cfg(
         cfg=cfg,
@@ -624,22 +750,20 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
     # Initialize Weights & Biases on main process (optional)
     try:
         if distributed.is_main_process():
-            # Prefer explicit run name from config, else build one with timestamp
-            run_name = getattr(cfg, "wandb_run_name", None)
-            if not run_name:
-                run_name = f"DinoWithLora_{time.strftime('%Y%m%d-%H%M%S')}"
-            # Persist so do_evaluation() reuses the same name for all eval jobs
-            # of this run instead of minting a new timestamp per checkpoint.
-            with open_dict(cfg):
-                cfg.wandb_run_name = run_name
+            # Already resolved before the iteration-0 eval, so training and every
+            # eval job share one name.
+            run_name = _resolve_wandb_run_name(cfg)
+            image_mode = getattr(cfg, "wandb_image_mode", "delay")
 
             wandb.init(
                 project=getattr(cfg, "wandb_project", "dinov3"),
                 name=run_name,
                 group=getattr(cfg, "wandb_group", "30EPOCHS_exp"),
+                tags=[f"image_mode:{image_mode}"],
                 config={
                     "batch_size_per_gpu": cfg.train.batch_size_per_gpu,
                     "global_batch_size": global_batch_size,
+                    "image_mode": image_mode,
                 },
             )
     except Exception:
@@ -662,21 +786,20 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
     consecutive_nan_count = 0
 
     # Training loop
-    student = model.student                             
-    iteration = ZERO                              # Training step
-    # Outer per-epoch loop so we can call sampler.set_epoch(epoch) deterministically
-    for epoch in range(cfg.optim.epochs):
-        # call set_epoch on sampler if available
-        sampler = getattr(data_loader, "sampler", None)
+    student = model.student
+    iteration = ZERO + start_iter  # Training step
+    first_epoch = start_iter // OFFICIAL_EPOCH_LENGTH
+    sampler = getattr(data_loader, "sampler", None)
+    if sampler is not None and hasattr(sampler, "set_epoch"):
+        sampler.set_epoch(first_epoch)
+    # One iterator for the whole run (the samplers are infinite). A fresh iter() per epoch re-forked every
+    # dataloader worker each epoch, and CPU memory grew until the 2M-series CauKer runs were OOM-killed.
+    epoch_iter = iter(data_loader)
+    for epoch in range(first_epoch, cfg.optim.epochs):
         logger.info(f"Epoch {epoch} started. Sampler: {sampler}")
-        if sampler is not None and hasattr(sampler, "set_epoch"):
-            sampler.set_epoch(epoch)
 
-        # create a fresh iterator for this epoch so the sampler.__iter__ runs anew
-        epoch_iter = iter(data_loader)
-
-        # number of iterations to run in this epoch
-        epoch_iters = OFFICIAL_EPOCH_LENGTH
+        # number of iterations to run in this epoch (a resumed run may start mid-epoch)
+        epoch_iters = OFFICIAL_EPOCH_LENGTH - (start_iter % OFFICIAL_EPOCH_LENGTH if epoch == first_epoch else 0)
 
         for data in metric_logger.log_every(
             epoch_iter,
@@ -722,8 +845,15 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
                     if distributed.is_main_process():
                         logger.warning(f"[iter {it}] Failed to clear sharding propagator cache: {e}")
 
-            if it % 100 == 0 and distributed.is_main_process():
+            # tracemalloc is OFF by default: it keeps a trace record for every live
+            # allocation (~1.9M objects here), so leaving it on for a whole run costs
+            # several GB of rank-0 RSS and grows -- it was itself a large part of the
+            # OOM that killed jobs 20834666/20834698 at epoch 2 under a 48G limit.
+            # It exists to debug the FSDP2 / DTensor-cache leaks, both now patched
+            # above. Re-enable deliberately with TRACEMALLOC=1 when hunting a leak.
+            if os.environ.get("TRACEMALLOC") == "1" and it % 100 == 0 and distributed.is_main_process():
                 import tracemalloc
+
                 # one-time start
                 if it == 0:
                     tracemalloc.start()
@@ -737,10 +867,7 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
             # DEBUG: check for leaked tensors
             # Detach to free computation graph
             total_loss = total_loss.detach()
-            metrics_dict = {
-                k: v.detach().item() if isinstance(v, torch.Tensor) else v
-                for k, v in metrics_dict.items()
-            }
+            metrics_dict = {k: v.detach().item() if isinstance(v, torch.Tensor) else v for k, v in metrics_dict.items()}
             # Gradient clipping
             if cfg.optim.clip_grad:
                 for k, v in student.items():
@@ -763,7 +890,10 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
             )
             total_loss = total_loss_all_ranks.mean()
             metrics_values = torch.stack(
-                [torch.as_tensor(v, dtype=torch.float32, device=total_loss.device).detach() for v in metrics_dict.values()]
+                [
+                    torch.as_tensor(v, dtype=torch.float32, device=total_loss.device).detach()
+                    for v in metrics_dict.values()
+                ]
             )
             torch.distributed.all_reduce(
                 metrics_values,
@@ -808,6 +938,26 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
             metric_logger.update(last_layer_lr=last_layer_lr)
             metric_logger.update(total_loss=total_loss, **metrics_dict)
 
+            # Mirror the losses/schedules to W&B. metrics_dict is already all-reduced
+            # across ranks above, so these are global averages, not rank-0 values.
+            if distributed.is_main_process():
+                try:
+                    wandb_metrics = {"train/total_loss": float(total_loss), "epoch": epoch}
+                    for name, value in metrics_dict.items():
+                        # clip_grad adds "<student_key>_grad_norm" entries; keep them
+                        # on their own panel so the loss charts stay readable.
+                        prefix = "grad_norm" if name.endswith("_grad_norm") else "train"
+                        wandb_metrics[f"{prefix}/{name.removesuffix('_grad_norm')}"] = float(value)
+                    wandb_metrics["schedule/lr"] = float(lr)
+                    wandb_metrics["schedule/wd"] = float(wd)
+                    wandb_metrics["schedule/momentum"] = float(mom)
+                    wandb_metrics["schedule/last_layer_lr"] = float(last_layer_lr)
+                    wandb_metrics["schedule/teacher_temp"] = float(teacher_temp)
+                    wandb.log(wandb_metrics, step=iteration)
+                except Exception:
+                    # never let logging take down training
+                    pass
+
             # Log aggregated RAM usage (sum of RSS across ranks) to W&B
             try:
                 rss = psutil.Process().memory_info().rss
@@ -815,14 +965,14 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
                     rss_tensor = torch.tensor([rss], device=total_loss.device, dtype=torch.float64)
                     torch.distributed.all_reduce(rss_tensor, op=torch.distributed.ReduceOp.SUM)
                     if distributed.is_main_process():
-                        total_ram_gb = float(rss_tensor.item()) / (1024 ** 3)
+                        total_ram_gb = float(rss_tensor.item()) / (1024**3)
                         try:
                             wandb.log({"ram_job_gb": total_ram_gb}, step=iteration)
                         except Exception:
                             pass
                 else:
                     # single-process: log local RSS
-                    total_ram_gb = rss / (1024 ** 3)
+                    total_ram_gb = rss / (1024**3)
                     try:
                         wandb.log({"ram_job_gb": total_ram_gb}, step=iteration)
                     except Exception:
@@ -831,7 +981,8 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
                 pass
             # Submit evaluation jobs
             if (
-                cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
+                cfg.evaluation.eval_period_iterations > 0
+                and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
                 # and iteration != max_iter - 1
             ):
                 do_evaluation(cfg, model, f"training_{iteration}", process_group=process_subgroup)
@@ -848,19 +999,32 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
                     overwrite=True,
                     process_group=process_subgroup,
                 )
-                # Run evaluation after saving checkpoint (only on subgroup main process)
-                if distributed.is_subgroup_main_process():
+                # Run evaluation after saving checkpoint (only on subgroup main process).
+                # EVAL_EVERY_EPOCHS>1 evaluates only every Nth checkpoint (plus the last).
+                # The eval jobs carry --dependency=singleton, so they run strictly one at a
+                # time to keep one writer on the shared companion W&B run; each sweep takes
+                # ~45 min while an epoch takes ~13, so evaluating every epoch puts the curve
+                # ~15h behind a 30-epoch run. N=3 keeps the live curve roughly in step and
+                # the skipped checkpoints are re-evaluated in parallel afterwards with
+                # dinov3/scripts/backfill_evals.sh (JSON only, W&B written in one pass).
+                _epoch_idx = (iteration + 1) // cfg.checkpointing.period
+                _every = max(1, int(os.environ.get("EVAL_EVERY_EPOCHS", "1")))
+                _is_last = (iteration + 1) >= max_iter
+                _do_eval = _is_last or (_epoch_idx % _every == 0)
+                if distributed.is_subgroup_main_process() and not _do_eval:
+                    logger.info(
+                        "Skipping live eval for checkpoint %s (EVAL_EVERY_EPOCHS=%d); backfill it later",
+                        iteration,
+                        _every,
+                    )
+                if distributed.is_subgroup_main_process() and _do_eval:
                     try:
-                        # No further save fits before max_iter -> this is the final
-                        # checkpoint; tell the eval job not to delete it.
-                        is_last_checkpoint = iteration + cfg.checkpointing.period > max_iter
                         do_evaluation(
                             cfg,
                             model,
                             f"checkpoint_{iteration}",
                             process_group=process_subgroup,
                             ckpt_dir=(ckpt_dir / str(iteration)),
-                            keep_checkpoint=is_last_checkpoint,
                         )
                         torch.cuda.synchronize()
                     except Exception:
@@ -870,6 +1034,23 @@ def do_train(cfg, model, resume=False, fsdp_param_groups=[],op_dispatchers=None)
                     if "keep_every" in cfg.checkpointing and (iteration + 1) % cfg.checkpointing.keep_every == 0:
                         keep_checkpoint_copy(ckpt_dir / str(iteration))
 
+            if cfg.train.get("stop_iter", -1) > 0 and iteration + 1 >= cfg.train.stop_iter:
+                logger.info("Reached train.stop_iter=%d, stopping", cfg.train.stop_iter)
+                metric_logger.synchronize_between_processes()
+                return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+            if iteration % 500 == 0 and distributed.is_subgroup_main_process():
+                # CPU memory of this rank's process tree (PSS counts shared pages once), to catch dataloader leaks
+                me = psutil.Process()
+                kids = me.children(recursive=True)
+                pss = sum(_pss(p) for p in [me, *kids]) / 2**30
+                logger.info(
+                    "cpu mem it=%d: main_rss=%.1fG tree_pss=%.1fG procs=%d",
+                    iteration,
+                    me.memory_info().rss / 2**30,
+                    pss,
+                    1 + len(kids),
+                )
             iteration = iteration + 1
             # end epoch early if we passed max iterations
             if iteration > max_iter:
@@ -942,11 +1123,10 @@ def main(argv=None):
                 )
             return _replication_spec_cache[key]
 
-
         OpDispatcher._try_replicate_spec_for_scalar_tensor = _cached_try_replicate_spec_for_scalar_tensor
         logger.info("Applied DTensor replication spec cache patch to fix memory leak")
     except Exception as e:
-        logger.warning(f"DTensor leak patch failed to apply: {e} — continuing without patch")    
+        logger.warning(f"DTensor leak patch failed to apply: {e} — continuing without patch")
     ### DTENSOR LEAK FIX - END
 
     ### FSDP2 INFERENCE POST-FORWARD LEAK FIX - START
@@ -979,12 +1159,13 @@ def main(argv=None):
     # (unbounded) and is cleared periodically in the training loop.
     try:
         from torch.distributed.tensor import DTensor
+
         _op_dispatchers = [DTensor._op_dispatcher]
         logger.info("Tracking DTensor op dispatcher singleton for periodic cache clearing")
     except Exception as e:
         _op_dispatchers = []
         logger.warning(f"OpDispatcher hook failed: {e}")
-### SHARDING PROP CACHE CLEAR - END
+    ### SHARDING PROP CACHE CLEAR - END
 
     # Fill all values with `nans` so that we identify
     # non-initialized values
@@ -1006,13 +1187,14 @@ def main(argv=None):
             + 1
         )
         return do_evaluation(cfg, model, f"manual_{iteration}")
-    do_train(cfg, model, resume=not args.no_resume, fsdp_param_groups=[], op_dispatchers=_op_dispatchers )
+    do_train(cfg, model, resume=not args.no_resume, fsdp_param_groups=[], op_dispatchers=_op_dispatchers)
+
 
 def check_nan_parameters(model, stage_name: str):
     """Check all model parameters for NaN values and log findings."""
     nan_params = []
     ok_params = []
-    
+
     for name, param in model.named_parameters():
         if param.isnan().any():
             nan_count = param.isnan().sum().item()
@@ -1020,13 +1202,14 @@ def check_nan_parameters(model, stage_name: str):
             nan_params.append((name, nan_count, total, param.shape))
         else:
             ok_params.append(name)
-    
+
     if nan_params:
         logger.warning(f"[{stage_name}] Found {len(nan_params)} parameters with NaN:")
         for name, nan_count, total, shape in nan_params:
             logger.warning(f"  NaN: {name} | shape={shape} | {nan_count}/{total} values are NaN")
     else:
         logger.info(f"[{stage_name}] All {len(ok_params)} parameters are NaN-free ✓")
+
 
 if __name__ == "__main__":
     main()

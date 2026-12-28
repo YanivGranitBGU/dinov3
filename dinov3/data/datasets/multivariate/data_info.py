@@ -18,7 +18,7 @@ for name in dataset_folders:
     try:
         # Load the training set to get metadata
         X, y = load_classification(name, extract_path=data_path, split="train")
-        
+
         # X shape is (n_instances, n_channels, n_timepoints)
         n_samples, n_channels, n_length = X.shape
 
@@ -27,21 +27,23 @@ for name in dataset_folders:
         class_counts = {str(c): int(n) for c, n in zip(classes, counts)}
         n_classes = len(classes)
 
-        summary_data.append({
-            "Dataset Name": name,
-            "Samples (Train)": n_samples,
-            "Channels": n_channels,
-            "Sequence Length": n_length,
-            "Number of Classes": n_classes,
-            "Total Shards (Samples * Channels)": n_samples * n_channels,
-            "Samples per Class": class_counts,
-        })
+        summary_data.append(
+            {
+                "Dataset Name": name,
+                "Samples (Train)": n_samples,
+                "Channels": n_channels,
+                "Sequence Length": n_length,
+                "Number of Classes": n_classes,
+                "Total Shards (Samples * Channels)": n_samples * n_channels,
+                "Samples per Class": class_counts,
+            }
+        )
 
         # Console summary for this dataset
         print(f"✅ Processed {name}")
         print(f"   Total samples: {n_samples}")
         print(f"   Classes ({n_classes}): {class_counts}")
-        
+
     except Exception as e:
         print(f"❌ Could not process {name}: {e}")
 

@@ -101,6 +101,44 @@ def collate_data_and_cast(
     }
     if collated_gram_teacher_crops is not None:
         out["collated_gram_teacher_crops"] = collated_gram_teacher_crops.to(dtype)
+    # Crop geometry for the band loss, crop-major like the crops themselves: [n_crops * B, 2]
+    # (mixed-view batches: plain line/window crops carry no geometry, so require it on every sample)
+    if all("global_crops_geom" in s[0] and "local_crops_geom" in s[0] for s in samples_list):
+        out["global_crops_geom"] = torch.tensor(
+            [s[0]["global_crops_geom"][i] for i in range(n_global_crops) for s in samples_list], dtype=torch.float32
+        )
+        out["local_crops_geom"] = torch.tensor(
+            [s[0]["local_crops_geom"][i] for i in range(n_local_crops) for s in samples_list], dtype=torch.float32
+        )
+    # Line-teacher targets (dinov3/train/line_distill.py), crop-major like the crops: [n * B, 1, H, W]
+    if all("global_crops_line" in s[0] for s in samples_list):
+        n_line_local = len(samples_list[0][0]["local_crops_line"])
+        out["global_crops_line"] = torch.stack(
+            [s[0]["global_crops_line"][i] for i in range(n_global_crops) for s in samples_list]
+        )
+        out["local_crops_line"] = torch.stack(
+            [s[0]["local_crops_line"][i] for i in range(n_line_local) for s in samples_list]
+        )
+        if all("global_crops_line_neg" in s[0] for s in samples_list):  # phase-hard negatives, same layout
+            out["global_crops_line_neg"] = torch.stack(
+                [s[0]["global_crops_line_neg"][i] for i in range(n_global_crops) for s in samples_list]
+            )
+            out["local_crops_line_neg"] = torch.stack(
+                [s[0]["local_crops_line_neg"][i] for i in range(n_line_local) for s in samples_list]
+            )
+    # Full-height student views of the line-teacher crops (line_distill.full_height), crop-major: [n * B, 3, h, w]
+    if all("global_crops_fh" in s[0] for s in samples_list):
+        n_fh_local = len(samples_list[0][0]["local_crops_fh"])
+        out["global_crops_fh"] = torch.stack(
+            [s[0]["global_crops_fh"][i] for i in range(n_global_crops) for s in samples_list]
+        )
+        out["local_crops_fh"] = torch.stack(
+            [s[0]["local_crops_fh"][i] for i in range(n_fh_local) for s in samples_list]
+        )
+    # Peak-phase teacher crops (dinov3/train/pk_distill.py), crop-major like the global crops: [2B, 3, H, W]
+    if all("global_crops_pk" in s[0] for s in samples_list):
+        for k in ("global_crops_pk", "global_crops_pk_neg"):
+            out[k] = torch.stack([s[0][k][i] for i in range(n_global_crops) for s in samples_list])
     return out
 
 

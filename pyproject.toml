@@ -43,3 +43,23 @@ ignore = ["E203", "E501"]
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
 "hubconf.py" = ["F401"]
+
+[dependency-groups]
+dev = [
+    "aeon>=1.5.0",
+    "ftfy>=6.3.1",
+    "matplotlib>=3.8",
+    "omegaconf>=2.3.1",
+    "psutil>=5.9",
+    "regex>=2026.1.15",
+    "scikit-learn>=1.6.1",
+    "submitit>=1.5.4",
+    "termcolor>=3.1.0",
+    # torch >=2.5 required: dinov3/fsdp/ac_compile_parallelize.py uses the FSDP2
+    # API (register_fsdp_forward_method). Pinning 2.3.0 here silently downgrades
+    # a working venv and breaks training at import time.
+    "torch==2.11.0",
+    "torchmetrics>=1.8.2",
+    "torchvision==0.26.0",
+    "wandb>=0.28.0",
+]

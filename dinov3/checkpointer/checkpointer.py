@@ -118,6 +118,39 @@ def save_checkpoint(
     if optimizer is not None:
         to_save["optimizer"] = dcpsd.get_optimizer_state_dict(model, optimizer)
     to_save.update(others)
+    # Debug: report LoRA adapter stats to help detect unexpected changes to adapters
+    try:
+        if rank == 0:
+            lora_A_keys = []
+            lora_B_keys = []
+            lora_B_nonzero = []
+            # Try to inspect the in-memory state dict (best-effort; some entries may be DTensor)
+            state = None
+            try:
+                state = model.state_dict()
+            except Exception:
+                state = None
+            if isinstance(state, dict):
+                for k, v in state.items():
+                    low_k = k.lower()
+                    if ".lora_a" in low_k or ".lora_a" in k:
+                        lora_A_keys.append(k)
+                    if ".lora_b" in low_k or ".lora_b" in k:
+                        lora_B_keys.append(k)
+                        try:
+                            if isinstance(v, torch.Tensor) and torch.any(v.float() != 0):
+                                lora_B_nonzero.append(k)
+                        except Exception:
+                            # ignore inspection failures
+                            pass
+            logger.info(
+                "LoRA adapter stats before save: A_keys=%d, B_keys=%d, B_nonzero=%d",
+                len(lora_A_keys),
+                len(lora_B_keys),
+                len(lora_B_nonzero),
+            )
+    except Exception:
+        logger.exception("Failed to compute LoRA stats before checkpoint save")
     dcp.save(
         to_save,
         storage_writer=dcpfs.FileSystemWriter(ckpt_dir_tmp),
@@ -276,23 +309,21 @@ def _normalize_checkpoint_state_dict(state_dict: dict[str, torch.Tensor]) -> dic
     return cleaned
 
 
-def _score_state_dict_match(state_dict: dict[str, torch.Tensor], target: torch.nn.Module, skip_load_keys: List[str] | None = None) -> int:
+def _score_state_dict_match(
+    state_dict: dict[str, torch.Tensor], target: torch.nn.Module, skip_load_keys: List[str] | None = None
+) -> int:
     skip_load_keys = skip_load_keys or []
     target_state_dict = target.state_dict()
-    # Filter out keys that should be skipped (e.g., LoRA adapter keys for pretrained checkpoints without LoRA)
-    # and remove PEFT wrapper prefixes (base_model.model. prefix added by PEFT when wrapping models)
+    # Filter out keys that should be skipped (e.g., LoRA adapter keys for pretrained checkpoints without LoRA).
     target_state_dict_filtered = {}
     for k, v in target_state_dict.items():
         # Skip keys that match skip_load_keys
         if any(skip_key in k for skip_key in skip_load_keys):
             continue
-        # Remove PEFT wrapper prefix for fair comparison
-        normalized_key = k.replace("base_model.model.", "")
-        target_state_dict_filtered[normalized_key] = v
+        target_state_dict_filtered[k] = v
     return len(set(state_dict.keys()) & set(target_state_dict_filtered.keys()))
 
 
-# Initialize a FSDP2 model from DCP or PyTorch standard checkpoint
 def init_fsdp_model_from_checkpoint(
     model: torch.nn.Module,
     checkpoint_path: str,
@@ -322,6 +353,12 @@ def init_fsdp_model_from_checkpoint(
         if hasattr(model, "backbone") and isinstance(getattr(model, "backbone"), torch.nn.Module):
             candidate_targets.append(("backbone", getattr(model, "backbone")))
 
+        # LOG 1: what are we scoring against?
+        logger.info(f"Checkpoint has {len(checkpoint)} keys, e.g.: {list(checkpoint.keys())[:5]}")
+        for target_name, target in candidate_targets:
+            target_keys = list(target.state_dict().keys())
+            logger.info(f"Target '{target_name}' has {len(target_keys)} keys, e.g.: {target_keys[:5]}")
+
         best_score = -1
         best_target = model
         best_target_name = "model"
@@ -330,6 +367,8 @@ def init_fsdp_model_from_checkpoint(
         for target_name, target in candidate_targets:
             for variant_name, state_dict in candidate_state_dicts:
                 score = _score_state_dict_match(state_dict, target, skip_load_keys)
+                # LOG 2: which combination wins and with what score?
+                logger.info(f"Score for target='{target_name}', variant='{variant_name}': {score}")
                 if score > best_score:
                     best_score = score
                     best_target = target
@@ -338,9 +377,7 @@ def init_fsdp_model_from_checkpoint(
                     best_variant_name = variant_name
 
         if best_score <= 0:
-            raise ValueError(
-                f"Checkpoint at {checkpoint_path} does not match model or backbone state dict keys"
-            )
+            raise ValueError(f"Checkpoint at {checkpoint_path} does not match model or backbone state dict keys")
 
         logger.info(
             f"Matched checkpoint {checkpoint_path} to {best_target_name} using {best_variant_name} keys "
@@ -356,55 +393,73 @@ def init_fsdp_model_from_checkpoint(
             )
         else:
             world_mesh = DeviceMesh.from_group(process_group, "cuda")
-        
-        # For PEFT-wrapped models, map checkpoint keys to model keys first to determine sharding
+
         model_state_dict_keys = set(best_target.state_dict().keys())
         key_mapping = {}  # Maps checkpoint key to final model key
         for ckpt_key in best_state_dict.keys():
             if any(skip_load_key in ckpt_key for skip_load_key in skip_load_keys):
                 continue
-            # Try to find the corresponding model key with PEFT wrapper prefix
-            peft_key = f"base_model.model.{ckpt_key}"
-            if peft_key in model_state_dict_keys:
-                key_mapping[ckpt_key] = peft_key
-            elif ckpt_key in model_state_dict_keys:
+            if ckpt_key in model_state_dict_keys:
                 key_mapping[ckpt_key] = ckpt_key
-        
+
+        # LOG 3: how many keys actually mapped?
+        logger.info(f"Key mapping: {len(key_mapping)}/{len(best_state_dict)} checkpoint keys mapped")
+        # LOG 4: concrete examples of the actual mappings built
+        logger.info(f"Example mappings: { {k: key_mapping[k] for k in list(key_mapping.keys())[:5]} }")
+        # LOG 5: which keys had no match — these weights will silently not load
+        unmapped = [
+            k for k in best_state_dict.keys() if k not in key_mapping and not any(s in k for s in skip_load_keys)
+        ]
+        logger.info(f"Unmapped keys ({len(unmapped)}): {unmapped[:10]}")
+
         # Distribute tensors based on checkpoint key names, but check against both checkpoint and model key patterns
         chkpt = {}
         for ckpt_key, tensor in best_state_dict.items():
             if ckpt_key not in key_mapping:
                 continue  # Skip keys that won't be loaded
-            # Determine sharding: check if this key matches any keys_not_sharded pattern
-            # keys_not_sharded patterns may use "backbone." prefix from original model, but checkpoint keys don't
-            # So we check both the checkpoint key directly and with "backbone." prefix added
             should_shard = True
             for key_not_sharded_pattern in keys_not_sharded:
-                # Check if pattern matches checkpoint key directly (e.g., "rope_embed.periods" in "rope_embed.periods")
                 if key_not_sharded_pattern in ckpt_key:
                     should_shard = False
                     break
-                # Check if pattern matches after removing "backbone." prefix (e.g., "rope_embed.periods" from "backbone.rope_embed.periods")
                 pattern_without_backbone = key_not_sharded_pattern.replace("backbone.", "")
                 if pattern_without_backbone in ckpt_key:
                     should_shard = False
                     break
-            
+
             if should_shard:
                 chkpt[ckpt_key] = torch.distributed.tensor.distribute_tensor(tensor, world_mesh, src_data_rank=None)
             else:
                 chkpt[ckpt_key] = tensor
-        
+
         # Build load_target with properly mapped keys
         load_target = {}
         for ckpt_key, tensor in chkpt.items():
             final_model_key = key_mapping[ckpt_key]
             load_target[final_model_key] = tensor
         msg = best_target.load_state_dict(load_target, strict=False)
+        # LOG 6: PyTorch's own report — missing=stayed as random init, unexpected=had no home in model
         logger.info(
             f"Loaded checkpoint from {checkpoint_path} with {len(msg.missing_keys)} missing keys and "
             f"{len(msg.unexpected_keys)} unexpected keys"
         )
+        if msg.missing_keys:
+            # Report a small sample of missing keys as before
+            logger.info(f"Missing keys sample: {sorted(msg.missing_keys)[:10]}")
+            try:
+                # Count how many missing keys are NOT LoRA-related (i.e., do not contain 'lora_')
+                non_lora_missing = [k for k in msg.missing_keys if "lora_" not in k.lower()]
+                logger.info(
+                    "Missing non-LoRA keys: %d (out of %d missing keys). Sample: %s",
+                    len(non_lora_missing),
+                    len(msg.missing_keys),
+                    sorted(non_lora_missing)[:10],
+                )
+            except Exception:
+                # If anything goes wrong while analyzing, fall back to the original behavior
+                logger.exception("Failed to compute non-LoRA missing keys summary")
+        if msg.unexpected_keys:
+            logger.info(f"Unexpected keys sample: {sorted(msg.unexpected_keys)[:10]}")
     else:  # DCP checkpoint
         load_checkpoint(ckpt_dir=checkpoint_path, model=model, process_group=process_group)
 

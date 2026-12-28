@@ -6,25 +6,22 @@ import os
 # to focus on larger, more informative datasets for DINO pretraining.
 multivariate_list = [
     # Motion / activity / gestures
-    "NATOPS",                  # Motion capture: 24 channels (body sensors) - aircraft handling gestures
-    "RacketSports",            # Motion capture: body-worn sensors during racket sports
-    "UWaveGestureLibrary",     # Accelerometer-based hand gestures
-
+    "NATOPS",  # Motion capture: 24 channels (body sensors) - aircraft handling gestures
+    "RacketSports",  # Motion capture: body-worn sensors during racket sports
+    "UWaveGestureLibrary",  # Accelerometer-based hand gestures
     # Handwriting / trajectories
-    "CharacterTrajectories",   # Pen-tip x/y + pressure over time
-    "Handwriting",             # Online handwriting signals (pen trajectories)
-
+    "CharacterTrajectories",  # Pen-tip x/y + pressure over time
+    "Handwriting",  # Online handwriting signals (pen trajectories)
     # EEG / physiology / neuro
-    "FingerMovements",         # EEG: 28/56 channels - finger movement intention
-    "SelfRegulationSCP1",      # EEG: slow cortical potentials - self-regulation task 1
-    "SelfRegulationSCP2",      # EEG: slow cortical potentials - self-regulation task 2
-
+    "FingerMovements",  # EEG: 28/56 channels - finger movement intention
+    "SelfRegulationSCP1",  # EEG: slow cortical potentials - self-regulation task 1
+    "SelfRegulationSCP2",  # EEG: slow cortical potentials - self-regulation task 2
     # Other rich multivariate sensor datasets
-    "Epilepsy",                # 3-channel accelerometer - epileptic seizure detection
-    "PEMS-SF",                 # Traffic flow sensors (many channels, long sequences)
+    "Epilepsy",  # 3-channel accelerometer - epileptic seizure detection
+    "PEMS-SF",  # Traffic flow sensors (many channels, long sequences)
     "ArticularyWordRecognition",  # Articulatory features while speaking words
-    "DuckDuckGeese",           # Animal movement / trajectory-style multivariate signals
-    "Heartbeat",               # Multichannel heartbeat-related time series
+    "DuckDuckGeese",  # Animal movement / trajectory-style multivariate signals
+    "Heartbeat",  # Multichannel heartbeat-related time series
 ]
 
 os.makedirs("data/multivariate", exist_ok=True)

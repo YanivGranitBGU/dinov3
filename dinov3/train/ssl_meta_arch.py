@@ -17,12 +17,23 @@ from dinov3.configs import get_default_config
 from dinov3.data import DataAugmentationDINO
 from dinov3.fsdp.ac_compile_parallelize import ac_compile_parallelize
 from dinov3.layers.dino_head import DINOHead
+from dinov3.layers.loralinear import apply_manual_lora
 from dinov3.loss import DINOLoss, GramLoss, KoLeoLoss, KoLeoLossDistributed, iBOTPatchLoss
 from dinov3.models import build_model_from_cfg
+from dinov3.train.band_loss import BandHeads, band_row_weights, masked_dino_loss, pool_bands
 from dinov3.train.cosine_lr_scheduler import linear_warmup_cosine_decay
+from dinov3.train.line_distill import (
+    LineHead,
+    build_line_teacher,
+    line_distill_loss,
+    line_infonce_loss,
+    line_teacher_targets,
+    magnitude_weights,
+    student_features,
+)
 from dinov3.train.param_groups import fuse_params_groups, get_params_groups_with_decay_fsdp
+from dinov3.train.pk_distill import PatchHead, pk_patch_infonce, pk_teacher_tokens
 from dinov3.utils import count_parameters
-from peft import LoraConfig, get_peft_model
 
 logger = logging.getLogger("dinov3")
 
@@ -128,6 +139,53 @@ class SSLMetaArch(nn.Module):
         student_model_dict["ibot_head"] = ibot_head_class()
         teacher_model_dict["ibot_head"] = ibot_head_class()
         self.ibot_patch_loss = iBOTPatchLoss(cfg.ibot.head_n_prototypes)
+
+        # Band heads: one DINO head per B4 band (magnitude strip + 3 scale ranges). See band_loss.py.
+        band_cfg = cfg.get("band", None)
+        self.band_enabled = bool(band_cfg is not None and band_cfg.enabled)
+        if self.band_enabled:
+            assert cfg.crops.band_frac > 0, "band loss needs BandAwareResizedCrop (crops.band_frac > 0) for geometry"
+            logger.info(f"OPTIONS -- BAND -- {OmegaConf.to_container(band_cfg)}")
+            band_head_class = partial(
+                DINOHead,
+                in_dim=embed_dim,
+                out_dim=band_cfg.head_n_prototypes,
+                hidden_dim=cfg.dino.head_hidden_dim,
+                bottleneck_dim=cfg.dino.head_bottleneck_dim,
+                nlayers=cfg.dino.head_nlayers,
+            )
+            # In BOTH dicts: update_ema and get_params_groups iterate student.keys().
+            student_model_dict["band_heads"] = BandHeads(band_head_class)
+            teacher_model_dict["band_heads"] = BandHeads(band_head_class)
+            self.band_loss = DINOLoss(band_cfg.head_n_prototypes)  # used for its Sinkhorn-Knopp + student_temp
+
+        # Line-teacher distillation (dinov3/train/line_distill.py): every wavelet crop predicts a FROZEN windows
+        # encoder's features of the line plot of the same time span. Needs the line targets from the augmentation.
+        ld_cfg = cfg.get("line_distill", None)
+        self.line_distill_enabled = bool(ld_cfg is not None and ld_cfg.enabled)
+        self._line_teacher = [None]  # a list: kept out of the module tree (not sharded, not checkpointed)
+        self._line_whiten_stats = [None]  # (mu, W) for line_distill.target_whiten, same reason
+        if self.line_distill_enabled:
+            assert cfg.crops.band_frac > 0, "line distillation needs BandAwareResizedCrop (crops.band_frac > 0)"
+            assert ld_cfg.teacher_checkpoint, "line_distill.teacher_checkpoint: merged windows-encoder .pth"
+            logger.info(f"OPTIONS -- LINE DISTILL -- {OmegaConf.to_container(ld_cfg)}")
+            head = partial(LineHead, 2 * embed_dim, 2 * ld_cfg.teacher_dim, ld_cfg.head_hidden_dim)
+            # In BOTH dicts: update_ema and get_params_groups iterate student.keys(); the EMA copy is unused.
+            student_model_dict["line_head"] = head()
+            teacher_model_dict["line_head"] = head()
+
+        # Peak-phase teacher (dinov3/train/pk_distill.py): every global-crop patch token of the stripe student
+        # predicts a FROZEN wavelet encoder's token at the same position of the same crop rendered in peakphase.
+        pk_cfg = cfg.get("pk_distill", None)
+        self.pk_distill_enabled = bool(pk_cfg is not None and pk_cfg.enabled)
+        self._pk_teacher = [None]  # kept out of the module tree (not sharded, not checkpointed)
+        if self.pk_distill_enabled:
+            assert cfg.crops.band_frac > 0, "pk distillation needs BandAwareResizedCrop (crops.band_frac > 0)"
+            assert pk_cfg.teacher_checkpoint, "pk_distill.teacher_checkpoint: merged wavelet-encoder .pth"
+            logger.info(f"OPTIONS -- PK DISTILL -- {OmegaConf.to_container(pk_cfg)}")
+            head = partial(PatchHead, embed_dim, pk_cfg.teacher_dim, pk_cfg.head_hidden_dim)
+            student_model_dict["pk_head"] = head()
+            teacher_model_dict["pk_head"] = head()
 
         # Build student and teacher models
         self.student = nn.ModuleDict(student_model_dict)
@@ -320,6 +378,14 @@ class SSLMetaArch(nn.Module):
         self.student.ibot_head.init_weights()
         self.dino_loss.init_weights()
         self.ibot_patch_loss.init_weights()
+        if self.band_enabled:
+            # Parameters start as NaN (see the comment above); every new head must be initialised.
+            self.student.band_heads.init_weights()
+            self.band_loss.init_weights()
+        if self.line_distill_enabled:
+            self.student.line_head.init_weights()
+        if self.pk_distill_enabled:
+            self.student.pk_head.init_weights()
         self._copy_student_to_ema()
         if self.has_gram_teacher:
             if self.gram_ckpt is not None:
@@ -330,6 +396,9 @@ class SSLMetaArch(nn.Module):
                     skip_load_keys=[
                         "dino_head",
                         "ibot_head",
+                        "band_heads",
+                        "line_head",
+                        "pk_head",
                         "dino_loss.center",
                         "ibot_patch_loss.center",
                     ],
@@ -438,6 +507,23 @@ class SSLMetaArch(nn.Module):
             masks_weight=masks_weight,
             iteration=iteration,
         )
+
+        if self.band_enabled:
+            band_total, band_dict = self.compute_band_loss(
+                data, teacher_global, student_global, student_local, teacher_temp=teacher_temp
+            )
+            loss_accumulator = loss_accumulator + band_total
+            loss_dict |= band_dict
+
+        if self.line_distill_enabled:
+            line_total, line_dict = self.compute_line_distill_loss(data, student_global, student_local)
+            loss_accumulator = loss_accumulator + line_total
+            loss_dict |= line_dict
+
+        if self.pk_distill_enabled:
+            pk_total, pk_dict = self.compute_pk_distill_loss(data, student_global)
+            loss_accumulator = loss_accumulator + pk_total
+            loss_dict |= pk_dict
 
         self.backprop_loss(loss_accumulator)
 
@@ -597,6 +683,153 @@ class SSLMetaArch(nn.Module):
 
         return global_out, local_out
 
+    def compute_pk_distill_loss(self, data, student_global):
+        """Stripe-student patch tokens pick the peak-phase teacher's token of x over that of a phase-rotated x."""
+        pcfg = self.cfg.pk_distill
+        if self._pk_teacher[0] is None:
+            logger.info(f"Loading peak-phase teacher from {pcfg.teacher_checkpoint}")
+            self._pk_teacher[0] = build_line_teacher(pcfg.teacher_checkpoint)
+        n = data["global_crops_pk"].shape[0]
+        toks = pk_teacher_tokens(
+            self._pk_teacher[0], torch.cat([data["global_crops_pk"], data["global_crops_pk_neg"]], 0)
+        )
+        pos, neg = toks[:n], toks[n:]
+        student_tokens = student_global["patch_pre_head"].flatten(0, 1)  # [2B, P, D], crop-major like the pk crops
+        side = int(round(pos.shape[1] ** 0.5))
+        loss, stats = pk_patch_infonce(
+            self.student.pk_head,
+            student_tokens,
+            pos,
+            neg,
+            side,
+            n_tokens=pcfg.n_tokens,
+            top_frac=pcfg.top_frac,
+            temperature=pcfg.temperature,
+        )
+        return pcfg.weight * loss, {"pk_infonce_loss": loss.detach(), **stats}
+
+    def _line_whiten(self, t):
+        """line_distill.target_whiten = path of tools/teacher_whiten_stats.py output: fixed centering + ZCA whitening
+        of the teacher targets (the off-the-shelf DINOv3-L's raw targets are crowded: cos 0.76 between unrelated
+        series), eps picked by line_distill.whiten_eps. Empty: targets unchanged."""
+        lcfg = self.cfg.line_distill
+        path = lcfg.get("target_whiten", "")
+        if not path:
+            return t
+        if self._line_whiten_stats[0] is None:
+            st = torch.load(path, map_location="cpu")
+            W = st["W"][float(lcfg.get("whiten_eps", 0.03))]
+            self._line_whiten_stats[0] = (st["mu"].to(t.device), W.to(t.device))
+            logger.info(f"line targets whitened with {path} eps {lcfg.get('whiten_eps', 0.03)}")
+        mu, W = self._line_whiten_stats[0]
+        return (t.float() - mu) @ W
+
+    def compute_line_distill_loss(self, data, student_global, student_local):
+        """Wavelet crops predict the frozen windows encoder's features of the same time span's line plot."""
+        lcfg = self.cfg.line_distill
+        if self._line_teacher[0] is None:
+            logger.info(f"Loading line teacher from {lcfg.teacher_checkpoint}")
+            self._line_teacher[0] = build_line_teacher(lcfg.teacher_checkpoint)
+        lines = torch.cat([data["global_crops_line"], data["local_crops_line"]], 0)
+        n_local = data["local_crops_line"].shape[0] // (data["global_crops_line"].shape[0] // 2)
+        if lcfg.get("full_height", False):
+            # B': full-height student views (every scale row of the crop's time span, no band), pooled as
+            # [CLS | |W|-weighted patch mean] so the phase of the tokens that carry energy dominates the feature.
+            ps = self.cfg.student.patch_size
+            crops = [data["global_crops_fh"].cuda(non_blocking=True)]
+            if n_local > 0:
+                crops.append(data["local_crops_fh"].cuda(non_blocking=True))
+            outs = self.student.backbone(crops, masks=[None] * len(crops), is_training=True)
+            feats = []
+            for o, im in zip(outs, crops):
+                tok = o["x_norm_patchtokens"]
+                if lcfg.get("pool", "mean") == "wmag":
+                    w = magnitude_weights(im, ps, self.cfg.crops.rgb_mean[0], self.cfg.crops.rgb_std[0])
+                    pooled = (w.to(tok.dtype)[..., None] * tok).sum(1)
+                else:
+                    pooled = tok.mean(1)
+                feats.append(torch.cat([o["x_norm_clstoken"], pooled], -1))
+            pred = self.student.line_head(torch.cat(feats, 0))
+        elif lcfg.get("mask_band", False):
+            # Band-free pathway: a SEPARATE student forward of the same crops with the top patch row (which holds the
+            # magnitude band: 14 px of a 224 crop, 6 px of a 96 crop) cut off, so the contrastive term sees no band
+            # tokens at all (no attention to them, none in the pooled feature). DINO / iBOT still use the full crops.
+            ps = self.cfg.student.patch_size
+            B = data["global_crops_line"].shape[0] // 2
+            crops = [data["collated_global_crops"].cuda(non_blocking=True)[:, :, ps:, :]]
+            if n_local > 0:
+                crops.append(data["collated_local_crops"][: n_local * B].cuda(non_blocking=True)[:, :, ps:, :])
+            outs = self.student.backbone(crops, masks=[None] * len(crops), is_training=True)
+            feats = torch.cat([torch.cat([o["x_norm_clstoken"], o["x_norm_patchtokens"].mean(1)], -1) for o in outs], 0)
+            pred = self.student.line_head(feats)
+        else:
+            pred = self.student.line_head(student_features(student_global, student_local, n_local))
+        if lcfg.get("loss", "regress") == "infonce":
+            neg = torch.cat([data["global_crops_line_neg"], data["local_crops_line_neg"]], 0)
+            both = self._line_whiten(line_teacher_targets(self._line_teacher[0], torch.cat([lines, neg], 0)))
+            pos_t, neg_t = both[: lines.shape[0]], both[lines.shape[0] :]
+            batch_size = data["global_crops_line"].shape[0] // 2
+            loss, stats = line_infonce_loss(pred, pos_t, neg_t, batch_size, lcfg.get("temperature", 0.1))
+            return lcfg.weight * loss, {"line_infonce_loss": loss.detach(), **stats}
+        target = line_teacher_targets(self._line_teacher[0], lines)
+        loss = line_distill_loss(pred, target)
+        return lcfg.weight * loss, {"line_distill_loss": loss.detach()}
+
+    def compute_band_loss(self, data, teacher_global, student_global, student_local, *, teacher_temp):
+        """Auxiliary DINO loss on the 4 B4 band means, masked by per-view band coverage."""
+        bcfg = self.cfg.band
+        ps = self.cfg.student.patch_size
+        common = {
+            "patch_size": ps,
+            "band_frac": self.cfg.crops.band_frac,
+            "bounds": tuple(bcfg.bounds),
+            "min_cover": bcfg.min_cover,
+        }
+        g_patch = student_global["patch_pre_head"]  # [2, B, P, D]
+        l_patch = student_local["patch_pre_head"]  # [n_local, B, P_l, D]
+        n_g, B = g_patch.shape[:2]
+        n_l = l_patch.shape[0]
+        g_size = self.cfg.crops.global_crops_size
+        l_size = self.cfg.crops.local_crops_size
+        g_geom = data["global_crops_geom"].cuda(non_blocking=True)
+        l_geom = data["local_crops_geom"].cuda(non_blocking=True)
+        g_w, g_valid = band_row_weights(g_geom, n_rows=g_size // ps, crop_size=g_size, **common)
+        l_w, l_valid = band_row_weights(l_geom, n_rows=l_size // ps, crop_size=l_size, **common)
+        if bcfg.global_only:
+            # Local crops cover a band only ~1/3 of the time; masking them (rather than skipping the
+            # forward) leaves the band heads' FSDP call pattern unchanged and only global<->global pairs.
+            l_valid = torch.zeros_like(l_valid)
+
+        s_g = pool_bands(g_patch.flatten(0, 1), g_w)  # [2B, 4, D]
+        s_l = pool_bands(l_patch.flatten(0, 1), l_w)  # [n_l B, 4, D]
+        with torch.no_grad():
+            t_g = pool_bands(teacher_global["patch_pre_head"].flatten(0, 1), g_w)  # [2B, 4, D]
+
+        s_valid = torch.cat([g_valid, l_valid], 0).unflatten(0, (n_g + n_l, B))  # [S, B, 4]
+        t_valid = g_valid.unflatten(0, (n_g, B))  # [T, B, 4]
+        with torch.no_grad():
+            t_logits_all = self.teacher.band_heads([t_g[:, k] for k in range(4)])
+        s_logits_all = self.student.band_heads([torch.cat([s_g[:, k], s_l[:, k]], 0) for k in range(4)])
+        total, out = 0.0, {}
+        for k, name in enumerate(("mag", "b1", "b2", "b3")):
+            with torch.no_grad():
+                t_probs = self.band_loss.sinkhorn_knopp_teacher(t_logits_all[k], teacher_temp=teacher_temp)
+            s_logits = s_logits_all[k]
+            loss_k, n_pairs = masked_dino_loss(
+                s_logits.unflatten(0, (n_g + n_l, B)),
+                t_probs.unflatten(0, (n_g, B)),
+                s_valid[..., k],
+                t_valid[..., k],
+                student_temp=self.band_loss.student_temp,
+                n_diag=n_g,
+            )
+            total = total + bcfg.loss_weight * loss_k
+            out[f"band_{name}_loss"] = loss_k
+            out[f"band_{name}_pairs"] = n_pairs
+        out["band_valid_frac_global"] = g_valid.float().mean()
+        out["band_valid_frac_local"] = l_valid.float().mean()
+        return total, out
+
     def compute_losses(
         self,
         *,
@@ -715,10 +948,7 @@ class SSLMetaArch(nn.Module):
         if self.ema_params_lists is None:
             s_params, t_params = [], []
             for k in self.student.keys():
-                for s_p, t_p in zip(
-                    self.student[k].parameters(),
-                    self.model_ema[k].parameters()
-                ):
+                for s_p, t_p in zip(self.student[k].parameters(), self.model_ema[k].parameters()):
                     s_params.append(s_p)
                     t_params.append(t_p)
             self.ema_params_lists = (s_params, t_params)
@@ -733,26 +963,21 @@ class SSLMetaArch(nn.Module):
         if not self.has_gram_teacher:
             return
         use_lora = getattr(self.cfg, "lora", None) and self.cfg.lora.use_lora
-        skip_load_prefixes = ["dino_head.", "ibot_head."]
+        skip_load_prefixes = ["dino_head.", "ibot_head.", "band_heads.", "line_head.", "pk_head."]
         gram_state = {}
         for k, v in self.model_ema.state_dict().items():
             if any(k.startswith(prefix) for prefix in skip_load_prefixes):
                 continue
             if use_lora:
-                if ".lora_A." in k or ".lora_B." in k:
+                if ".lora_A" in k or ".lora_B" in k:  # skip LoRA matrices
                     continue
-                if ".lora_embedding_" in k or ".lora_magnitude_vector" in k:
-                    continue
-                k = (k
-                    .replace("_checkpoint_wrapped_module.", "")
-                    .replace("backbone.base_model.model.", "backbone.")
-                    .replace(".base_layer.", "."))
+                k = k.replace("_checkpoint_wrapped_module.", "")  # FSDP wrapper cleanup only
             gram_state[k] = v
         self.gram_teacher.load_state_dict(gram_state)
         self.gram_teacher.requires_grad_(False)
         self.gram_teacher.eval()
         self.gram_teacher_initialized = True
-    
+
     def build_data_augmentation_dino(self, cfg):
         return DataAugmentationDINO(
             cfg.crops.global_crops_scale,
@@ -765,8 +990,23 @@ class SSLMetaArch(nn.Module):
             local_crops_subset_of_global_crops=cfg.crops.localcrops_subset_of_globalcrops,
             share_color_jitter=cfg.crops.share_color_jitter,
             horizontal_flips=cfg.crops.horizontal_flips,
+            preserve_channel_semantics=cfg.crops.preserve_channel_semantics,
+            time_axis_crops=cfg.crops.time_axis_crops,
+            photometric_jitter=cfg.crops.photometric_jitter,
+            band_frac=cfg.crops.band_frac,
             mean=cfg.crops.rgb_mean,
             std=cfg.crops.rgb_std,
+            line_teacher_locals=cfg.line_distill.n_local
+            if cfg.get("line_distill") and cfg.line_distill.enabled
+            else -1,
+            line_teacher_hard_negatives=bool(
+                cfg.get("line_distill") and cfg.line_distill.enabled and cfg.line_distill.get("loss") == "infonce"
+            ),
+            pk_teacher=bool(cfg.get("pk_distill") and cfg.pk_distill.enabled),
+            line_teacher_neg_max_period_frac=float(
+                cfg.line_distill.get("neg_max_period_frac", 0.0) if cfg.get("line_distill") else 0.0
+            ),
+            line_teacher_full_height=bool(cfg.get("line_distill") and cfg.line_distill.get("full_height", False)),
         )
 
     def get_maybe_fused_params_for_submodel(self, m: nn.Module):
@@ -829,17 +1069,44 @@ class SSLMetaArch(nn.Module):
         return catted.chunk(subgroup_size, dim=over_dim)[distributed.get_subgroup_rank()].clone()
 
     def apply_lora(self, model: nn.Module) -> nn.Module:
-
-        cfg = self.cfg  
-        lora_cfg = LoraConfig(
-            r=cfg.lora.r,
-            lora_alpha=cfg.lora.alpha,
-            lora_dropout=cfg.lora.dropout,
+        cfg = self.cfg
+        model = apply_manual_lora(
+            model,
             target_modules=list(cfg.lora.target_modules),
-            bias="none",
+            rank=cfg.lora.r,
+            alpha=cfg.lora.alpha,
+            dropout=cfg.lora.dropout,
         )
-        model = get_peft_model(model, lora_cfg)
-        model.print_trainable_parameters()  # useful sanity check at startup
+        if getattr(cfg.lora, "freeze_base", True):
+            model = self._freeze_lora_base(model)
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        logger.info("Manual LoRA applied: trainable params %s / %s", f"{trainable:,}", f"{total:,}")
+        return model
+
+    def _freeze_lora_base(self, model: nn.Module) -> nn.Module:
+        """Freeze every backbone weight the adapters did not replace.
+
+        `apply_manual_lora` freezes only the layers it wraps, so without this the
+        MLPs keep training at full rank and the run is a full fine-tune.
+        `lora.trainable_modules` opts substrings back in.
+        """
+        keep = tuple(getattr(self.cfg.lora, "trainable_modules", None) or ())
+        frozen = 0
+        for name, param in model.named_parameters():
+            if ".lora_A" in name or ".lora_B" in name:
+                continue
+            if any(k in name for k in keep):
+                # requires_grad_(True), not `continue`: LoRALinear.__init__ already
+                # froze the base weight of every layer it wrapped, so merely skipping
+                # here leaves qkv/proj/fc1/fc2 frozen and only frees the norms and
+                # layerscale gammas LoRA does not wrap. patch_embed worked by luck --
+                # it is a Conv2d and was never wrapped.
+                param.requires_grad_(True)
+                continue
+            param.requires_grad_(False)
+            frozen += param.numel()
+        logger.info("LoRA base frozen: %s params (kept trainable: %s)", f"{frozen:,}", list(keep) or "none")
         return model
 
     def _init_lora_parameters(self):
@@ -847,13 +1114,10 @@ class SSLMetaArch(nn.Module):
         for module in self.student.modules():
             if not hasattr(module, "reset_lora_parameters"):
                 continue
-            if not hasattr(module, "lora_A"):
-                continue
-            for adapter_name in module.lora_A.keys():
-                module.reset_lora_parameters(adapter_name=adapter_name, init_lora_weights=True)
-                initialized += 1
+            module.reset_lora_parameters(init_lora_weights=True)
+            initialized += 1
         logger.info("Initialized LoRA adapters for %d wrapped modules", initialized)
-    
+
     def _log_parameter_stats(self):
         for name, module in [("student", self.student), ("teacher", self.teacher)]:
             total = sum(p.numel() for p in module.parameters())
@@ -878,14 +1142,9 @@ class SSLMetaArch(nn.Module):
                 t_params_raw = dict(self.model_ema[k].named_parameters())
                 t_params_canonical = {}
                 for t_name, t_p in t_params_raw.items():
-                    if ".lora_A." in t_name or ".lora_B." in t_name:
+                    if ".lora_A" in t_name or ".lora_B" in t_name:  # skip LoRA matrices
                         continue
-                    if ".lora_embedding_" in t_name or ".lora_magnitude_vector" in t_name:
-                        continue
-                    canonical = (t_name
-                        .replace("_checkpoint_wrapped_module.", "")
-                        .replace("base_model.model.", "")
-                        .replace(".base_layer", ""))
+                    canonical = t_name.replace("_checkpoint_wrapped_module.", "")  # FSDP cleanup only
                     t_params_canonical[canonical] = t_p
                 for name, gt_p in gt_params.items():
                     if name not in t_params_canonical:
